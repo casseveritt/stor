@@ -4,11 +4,17 @@ import re
 import os
 import sys
 import sqlite3
+import subprocess
 import time
 
-def escape_bash_special_chars(text):
-    t2 = re.sub(r"([\$\"])", r"\\\1", text)
-    return t2
+def b3sum_file(path):
+    # no shell, so any filename is passed through as is
+    out = subprocess.run(["b3sum", "--no-names", "--", path], capture_output=True, check=True, text=True).stdout
+    # b3sum marks a line with a leading backslash when it escapes the filename
+    digest = out.strip().lstrip("\\")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError(f"unexpected b3sum output for {path!r}: {out!r}")
+    return digest
 
 def import2filestore(bkupdir, importdir, relpathprefix):
     
@@ -73,8 +79,7 @@ def import2filestore(bkupdir, importdir, relpathprefix):
 
             rfp = os.path.join(relpathprefix, prfp)
             ifp = os.path.join(importdir, prfp)
-            ifpe = escape_bash_special_chars(ifp)
-            b3sum = os.popen(f'b3sum "{ifpe}"').read().split(' ')[0]
+            b3sum = b3sum_file(ifp)
             
             fsfp = os.path.join(bkupdir, "files", b3sum[:2], b3sum)
             if not os.path.exists(fsfp):
