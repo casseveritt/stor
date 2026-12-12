@@ -18,6 +18,7 @@ cur = con.cursor()
 files = cur.execute("select b3sum, relpath from relpaths order by relpath").fetchall()
 
 count = len(files)
+missing = []
 
 for file in files:
     count -= 1
@@ -25,8 +26,17 @@ for file in files:
     b3sum = file[0]
     fp = os.path.join(linkdir, relpath)
     if not os.path.exists(fp):
+        fstorepath = os.path.join(bkupdir, "files", b3sum[:2], b3sum)
+        # a partial copy of the store won't have every file yet
+        if not os.path.exists(fstorepath):
+            missing.append(file)
+            continue
         if not os.path.exists(os.path.dirname(fp)):
             print(f"{count} making {os.path.dirname(fp)}")
             os.makedirs(os.path.dirname(fp))
-        fstorepath = os.path.join(bkupdir, "files", b3sum[:2], b3sum)
         os.link(fstorepath, fp)
+
+if missing:
+    for b3sum, relpath in missing:
+        print(f"missing {b3sum} {relpath}", file=sys.stderr)
+    print(f"{len(missing)} of {len(files)} files are not in the store yet", file=sys.stderr)
