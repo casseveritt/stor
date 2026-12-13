@@ -412,10 +412,19 @@ def create_app(config_path: str | Path) -> FastAPI:
         parsed = urlparse(config.own_server)
         return f"https://{parsed.hostname}:8421"
 
+    def _save_registry_key(key: str) -> None:
+        config.registry_public_key = key
+        try:
+            config.save(config_path)
+        except OSError:
+            log.warning("Could not save the registry's public key")
+
     registry.init(
         get_registry_url=_registry_url,
         get_contacts=lambda: config.contacts,
         get_db=lambda: getattr(app.state, "db", None),
+        load_key=lambda: config.registry_public_key,
+        save_key=_save_registry_key,
     )
 
     async def _contact_server_url(node_id: str) -> str | None:
