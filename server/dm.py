@@ -813,9 +813,17 @@ async def dm_receive(body: ReceiveBody, request: Request, identity: FederatedOrT
     """
     if not identity.is_owner and identity.node_id is None:
         raise HTTPException(403, "Valid federated signature required")
+    # sender_node_id decides whose thread this lands in, so it must be the signer.
+    if not identity.is_owner and body.sender_node_id != identity.node_id:
+        raise HTTPException(403, "sender_node_id does not match the signing node")
 
     app = request.app
     db = app.state.db
+    thread = db.execute(
+        "SELECT peer_node_id FROM dm_threads WHERE thread_id = ?", (body.thread_id,)
+    ).fetchone()
+    if not identity.is_owner and thread and thread[0] != body.sender_node_id:
+        raise HTTPException(403, "Thread belongs to another node")
 
     # Deduplicate
     if db.execute("SELECT 1 FROM dm_messages WHERE id = ?", (body.id,)).fetchone():

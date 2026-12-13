@@ -363,6 +363,14 @@ def init_schema(con: sqlcipher3.Connection) -> None:
             con.commit()
         except Exception:
             pass
+    # node_ids of strangers used to be taken from their own /node reply, so drop
+    # any stored ones once; they are looked up again through the registry.
+    try:
+        con.execute("SELECT node_id_verified FROM users LIMIT 1")
+    except Exception:
+        con.execute("ALTER TABLE users ADD COLUMN node_id_verified INTEGER NOT NULL DEFAULT 0")
+        con.execute("UPDATE users SET node_id = NULL WHERE relationship = 'external'")
+        con.commit()
     for _col in ["notif_type TEXT DEFAULT 'mention'", "actor_name TEXT", "emoji TEXT",
                   "post_server TEXT DEFAULT ''", "post_node_id TEXT DEFAULT ''"]:
         try:

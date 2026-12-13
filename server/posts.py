@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 
-from .auth import AuthDep, FederatedOrTokenDep, OwnerDep
+from .auth import AuthDep, FederatedOrTokenDep, OwnerDep, origin_canonical
 from .crypto import encrypt_bytes
 from .db import now_ns
 
@@ -131,8 +131,11 @@ def _notify_mentions(body: str, post_id: str, app) -> None:
                     pub_b64 = _b64.b64encode(
                         priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
                     ).decode()
+                    origin_msg = origin_canonical(own_node_id, ts, node_address)
                     headers.update({"X-Public-Key": pub_b64, "X-Timestamp": ts,
-                                    "X-Signature": sig, "X-Origin-Server": node_address})
+                                    "X-Signature": sig, "X-Origin-Server": node_address,
+                                    "X-Origin-Signature": _b64.b64encode(
+                                        priv.sign(origin_msg.encode())).decode()})
                 _hx.post(f"{target_url.rstrip('/')}/notifications/mention",
                          json=payload, headers=headers, timeout=5)
             except Exception:

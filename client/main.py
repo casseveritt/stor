@@ -979,6 +979,22 @@ def create_app(config_path: str | Path) -> FastAPI:
         if not r.is_success:
             raise HTTPException(status_code=r.status_code, detail=r.text)
 
+    async def _sign_origin(timestamp: str) -> dict:
+        """Return X-Origin-Signature so a contact can trust a change of our address."""
+        if not (config.own_node_id and timestamp):
+            return {}
+        from server.auth import origin_canonical
+        canonical = origin_canonical(config.own_node_id, timestamp, config.own_server)
+        try:
+            async with httpx.AsyncClient() as hc:
+                r = await hc.post(_server + "/auth/sign-federated", json={"canonical": canonical},
+                                  headers=_internal_headers(), timeout=5)
+            if r.is_success:
+                return {"X-Origin-Signature": r.json()["signature"]}
+        except Exception:
+            pass
+        return {}
+
     @api.post("/posts/{post_id}/react")
     async def api_react(post_id: str, request: Request, server: str = ""):
         src = server or config.own_server
@@ -986,6 +1002,7 @@ def create_app(config_path: str | Path) -> FastAPI:
         body = json.dumps(await request.json()).encode()
         h = {**_headers(src), "X-Origin-Server": config.own_server,
              "Content-Type": "application/json", **await _sign_federated("POST", path, body)}
+        h.update(await _sign_origin(h.get("X-Timestamp", "")))
         async with httpx.AsyncClient() as hc:
             r = await hc.post(_call_url(src) + path, content=body, headers=h)
         if not r.is_success:
