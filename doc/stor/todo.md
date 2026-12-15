@@ -19,8 +19,12 @@ Open design items carried over from the discussion (see
 sparse-verification.md for full context):
 - Finalize the sidecar storage schema (sqlite table keyed by `b3sum`,
   alongside the existing `relpaths`/`verify.db` pattern).
-- Confirm the default atom size (1 MiB proposed) and whether it should vary
-  per-file or stay global.
+- Atom size: 1 MiB is now the shared default with reciprocal-storage.md,
+  recorded per blob in the sidecar. Vet it by measuring the catalog's size
+  distribution (share of files and bytes under 1 MiB, largest files).
+- Hosted fragments (held for other nodes) need a separate store root, so
+  `orphans.py` and `rsync_bkup.py` leave them alone; see the reconciliation
+  table in reciprocal-storage.md.
 - Decide the wire format for a tier-2 challenge/response, if/when this
   becomes part of node-to-node traffic rather than a local tool.
 - Decide default challenge count `K` per blob for the statistical

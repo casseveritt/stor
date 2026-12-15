@@ -119,7 +119,8 @@ fewer hashes to track.
 
 Hosts see fragment sizes, so an unusual size can help identify which
 fragments belong together. Software should default to one common size and
-pad the last segment.
+pad the last segment of a large file. Small files are a separate case (see
+[Small files](#small-files-and-bundling)).
 
 ## Contracts and accounting
 
@@ -253,8 +254,9 @@ in [sparse-verification.md](sparse-verification.md), in its
 - The storing node signs the root, chunk index, the requester's random
   nonce and the time.
 - The storing node keeps the upper tree (and as much of the lower tree as
-  it likes) as an implementation optimization. Atom size is its own local
-  setting and does not appear on the wire.
+  it likes) as an implementation optimization. The atom size is **1 MiB**,
+  the same default as `sparse-verification.md`, kept per blob in its
+  sidecar so it can change later. It does not appear on the wire.
 - A verifier may keep its own cache of the upper tree and ignore the top of
   the path, but the protocol does not depend on it.
 
@@ -328,7 +330,7 @@ sketch are defaults, not constants.
 |--------------------------|----------------------------------|----------------------------|
 | Hash and tree            | BLAKE3                           | Fragment name              |
 | Challenge unit           | 1 KiB BLAKE3 chunk (fixed by BLAKE3) | n/a                    |
-| Atom size                | Local choice of the storing node | Nowhere on the wire        |
+| Atom size                | 1 MiB, shared with sparse-verification | Per-blob sidecar; not on the wire |
 | Fragment size, *k*, *n*  | Set per file                     | Manifest                   |
 | Encryption               | AES-256-GCM **(proposal; see below)** | Manifest |
 | Key and signature type   | Ed25519                          | Public key and each signature |
@@ -351,6 +353,67 @@ data still uses it.
 cipher cost for the data itself. But the owner's machine and any gateway
 do, and a Raspberry Pi 4 has no AES hardware, so ChaCha20-Poly1305 may be
 the better default. Undecided.
+
+## Reconciling with the existing store and sparse verification
+
+The existing store ([current-state.md](current-state.md)) and the
+sparse-verification plan were written for a person's own, trusted hosts.
+Reciprocal storage adds data held for other nodes and adversarial peers.
+Where the two disagree, this is the resolution proposed here.
+
+| Topic | Existing store or plan | Reciprocal design | Resolution |
+|-------|------------------------|-------------------|------------|
+| Atom size | 1 MiB proposed; per-blob or global left open | Was left as a purely local setting | **1 MiB everywhere for now**, recorded per blob in the sidecar so it can change. Not on the wire. Still to vet (below). |
+| Blobs with no catalog row | `orphans.py` moves any blob in `files/` with no `relpaths` row into `unreferenced/` | Fragments held for partners have no owner relpath | Hosted fragments must not sit in the owner's `files/`. Keep them in a **separate store root of the same shape**, with one catalog row per fragment (for example relpath `<partner key>/<fragment root>`). Existing tools then work on it unchanged, and the row gives the per-partner List and reserved-space count. |
+| Whole-store replication | `rsync_bkup.py` pulls an entire store (minus `local/`) | Hosted fragments belong to partners | The hosted store is a separate root, so the owner's rsync never touches it. Between trusted hosts, rsync stays valid for the owner's own store (the household step). The bond protocol is for hosted fragments. |
+| What a hash names | A blob is named by the BLAKE3 of its **plaintext** | A fragment is named by the root of its **ciphertext** | Same layout and same `b3sum` rule, so the store holds fragments unchanged. The two namespaces never mix: the catalog maps relpath to plaintext hash; the manifest maps a plaintext hash to its fragments' roots, sizes and keys. |
+| Duplicate content | One blob per distinct content, shared by many relpaths | Each fragment has its own random key | Dedup stays in the owner's plaintext store. The manifest is keyed by plaintext hash, so one stored object is backed up once however many relpaths use it. There is no dedup across owners, by design. |
+| Hashing tool | `b3sum` command line, which gives only the root | Needs chunk and subtree hashes | A BLAKE3 library with tree access is needed (the `bao` project, or the BLAKE3 library's low-level interface; to check which fits). The CLI stays fine for root-only checks. |
+| Verifier cache | The verifier keeps the upper tree | The verifier needs only root and size; the server keeps the tree | Both work with the same response, which carries the path to the root. The cache is optional on the verifier side. |
+| Threat model | Benign: checking one's own replicas | Adversarial peers | Same mechanism. The untrusted-peer variant adds signed responses and distinct blobs per owner. |
+| Sidecar for small blobs | One row per atom | None needed for a blob of one atom | A blob of at most 1 MiB is a single atom whose hash is its root, so it needs no sidecar rows. |
+| Padding to a common size | n/a | Pad the last segment | Applies to large files only. See below. |
+
+### Vetting the 1 MiB atom
+
+What the atom size decides: how much a node reads and hashes to answer one
+challenge, how many hashes the sidecar and cache hold, and how coarsely a
+loss is located.
+
+- **Large files and fragments.** Cost is small. A 64 MiB fragment is 64
+  atoms, about 4 KB of tree. A 100 GB blob is about 100,000 atoms, a few MB
+  of leaves and the same again above them. A challenge reads one atom, so
+  300 challenges read about 300 MB from disk. That is fine on a Pi with a
+  disk or SSD. It is heavy on an SD card or a microcontroller (about 0.1 to
+  0.2 s of reading per challenge at 5 to 10 MB/s, plus hashing). Such a node
+  can store lower levels of the tree, for example down to 64 KiB, so it
+  re-hashes less. That is a local choice and does not change the wire.
+- **Small files.** A blob of at most 1 MiB is a single atom. A challenge
+  reads the whole blob, which is cheap, and no sidecar is needed. A 10 KB
+  file has only 10 chunks, so a handful of challenges covers it entirely.
+  The atom size is not the problem here. The per-object cost is: each
+  fragment is its own blob, request, manifest record and filesystem block.
+- **Still to measure.** Take the catalog's actual size distribution (the
+  `size` column, via `sizelist.py` or a query): the share of files and of
+  bytes under 1 MiB, and the largest files. Then estimate the manifest size
+  (roughly 100 bytes per fragment, so 305,000 files at 3 fragments each is
+  about 90 MB) and the per-challenge read cost on the slowest node class we
+  care about. If most bytes sit in large files, 1 MiB is right and small
+  files are only an overhead issue.
+
+### Small files and bundling
+
+Many small files cost more in objects and round trips than in bytes. Packing
+them into larger objects before encoding would help, but it should not be
+required. The protocol sees only fragments, so a **bundle is just a file**
+to it. The owner or gateway may pack small files into one segment, and the
+manifest then records for each file its bundle, offset and length. Nothing
+in the protocol, the store or the challenges needs to know. Without
+bundling, a small file is stored as small fragments, with two costs: each is
+a separate object, and its size is visible to hosts. Padding every small
+file up to an atom would hide the size but waste far more space than it
+saves, so padding is applied to a bundle if one is used, and otherwise not
+at all.
 
 ## Hardware and bandwidth
 
@@ -413,6 +476,11 @@ the manifest and recovery.
 - [ ] **Implementation:** part of `stor`, or its own project? (A fragment
   is already a plain `stor` blob, which argues for building it in `stor`.
   It should not depend on contacc.)
+- [ ] **Atom size:** 1 MiB is the shared default for now. Vet it against
+  the real mix of small and large files (see
+  [Vetting the 1 MiB atom](#vetting-the-1-mib-atom)).
+- [ ] **Small files:** how to treat files much smaller than an atom without
+  making bundling a requirement (see [Small files](#small-files-and-bundling)).
 - [ ] **Legal exposure:** what does a host risk by storing data it cannot
   read?
 

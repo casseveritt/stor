@@ -188,3 +188,8 @@ model — it assumes the `files/<hash>` content-addressing and catalog
 described here as given, and adds a way to verify or challenge for part of
 a blob without re-hashing or transferring the whole thing. It doesn't
 change anything described above; it's additive.
+
+[reciprocal-storage.md](reciprocal-storage.md) goes further and would also
+store fragments held for other nodes. Those must live in a separate store
+root, since `orphans.py` would quarantine any blob with no catalog row and
+`rsync_bkup.py` pulls a whole store; see its reconciliation table.

@@ -177,8 +177,9 @@ root and the blob size:
   tree (and as much of the lower tree as it likes) so it can build the
   path without re-hashing the whole blob. It still has to read the atom it
   is asked about to compute the hashes inside it. How much to store is its
-  own choice and invisible on the wire, so **atom size is a local setting
-  of the storing node**, not a protocol parameter.
+  own choice and invisible on the wire, so the **atom size (1 MiB by
+  default) is a property of the storing node's sidecar**, not a protocol
+  parameter.
 - **The verifier needs only the root and size.** Resending the top of the
   path costs about 200 bytes per response. In return a phone, a very small
   node, or a third-party witness can check a response, and a recorded
@@ -219,8 +220,12 @@ between nodes that don't fully trust each other.
 
 - Finalize the sidecar storage schema and where it's built/maintained
   relative to `relpaths`/`verify.db`.
-- Decide the default atom size (1 MiB proposed) and whether it should be
-  configurable per-blob or global.
+- Atom size: **1 MiB is the agreed default**, shared with
+  [reciprocal-storage.md](reciprocal-storage.md). Record it per blob in the
+  sidecar so it can change later. Still to vet against the real mix of
+  small and large files; see "Vetting the 1 MiB atom" in that document. A
+  blob of at most one atom needs no sidecar rows, since its hash is the
+  root.
 - Decide the wire format for a tier-2 challenge/response (fields, encoding)
   if/when this becomes part of node-to-node `stor` protocol traffic rather
   than a local tool. Direction proposed above: a range request for one
