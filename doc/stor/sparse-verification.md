@@ -145,6 +145,61 @@ Three tiers, increasing in cost and strength:
    actually repairing/re-syncing a region that *failed* a tier-2 challenge,
    not for routine checking.
 
+## Client-side cache of the upper tree
+
+The intent behind tier 2 is that the verifier keeps the **upper subtree**
+for each blob: every atom CV plus the tree above them up to the root. With
+that cache, a challenge response only has to carry the chunk and the
+sibling hashes *inside* its atom. The verifier checks the chunk up to the
+atom CV (which it already holds), and the rest of the path from the atom
+to the root is reconstructed locally from the cache. Nothing above the
+atom is re-hashed, fetched or sent, and no blob data is re-read.
+
+This is a purely local optimization, not part of the proof itself: the
+cache is derived from the blob and can always be rechecked against the
+root, so it is never authoritative and never needs to be trusted from
+anywhere else.
+
+## Untrusted peers: the network protocol variant
+
+For node-to-node traffic with peers that may be adversarial (the
+reciprocal-storage design builds on this), the protocol is kept simpler
+than the cached form above, so that the verifier needs nothing but the
+root and the blob size:
+
+- **The unit of challenge is the native 1024-byte BLAKE3 chunk**, not a
+  larger block. This is fixed by BLAKE3, so it is not a parameter. A
+  response is the chunk plus the sibling hashes **all the way to the
+  root**: for a 64 MiB blob that is about 16 hashes (512 bytes) plus the
+  1 KiB chunk, about 1.5 KB. This is the same shape as the slice encoding
+  in the `bao` project, so an existing implementation can be used.
+- **The cache moves to the server.** The storing peer keeps the upper
+  tree (and as much of the lower tree as it likes) so it can build the
+  path without re-hashing the whole blob. It still has to read the atom it
+  is asked about to compute the hashes inside it. How much to store is its
+  own choice and invisible on the wire, so **atom size is a local setting
+  of the storing node**, not a protocol parameter.
+- **The verifier needs only the root and size.** Resending the top of the
+  path costs about 200 bytes per response. In return a phone, a very small
+  node, or a third-party witness can check a response, and a recorded
+  response is self-contained evidence that anyone holding the root can
+  verify. A verifier that does keep the cache above is free to use it and
+  ignore the upper part of the path. The protocol does not need to know.
+- **The response is signed** by the storing peer over the root, the chunk
+  index, the requester's random nonce and the time, so a success can be
+  shown to others and cannot be replayed.
+- **Blobs held for different owners must be distinct objects.** Content
+  addressing normally lets several hosts hold the same blob. For
+  challenges against untrusted peers that lets a cheater fetch the chunk
+  from another holder when asked. The reciprocal-storage design avoids
+  this by encrypting every fragment separately with its own random key and
+  naming it by the root of the ciphertext.
+
+Detection per challenge depends only on the fraction of data lost, not on
+the size of the unit challenged, so the small unit simply makes many
+challenges cheap: about 300 of them, enough to catch a 1% loss with 95%
+confidence, move roughly 450 KB in total.
+
 ## Threat model note
 
 Tier 2's unpredictability matters most against an adversarial peer that
@@ -168,5 +223,7 @@ between nodes that don't fully trust each other.
   configurable per-blob or global.
 - Decide the wire format for a tier-2 challenge/response (fields, encoding)
   if/when this becomes part of node-to-node `stor` protocol traffic rather
-  than a local tool.
+  than a local tool. Direction proposed above: a range request for one
+  1 KiB chunk, answered with a `bao`-style slice to the root and a
+  signature over root, chunk index, nonce and time.
 - Decide default challenge count `K` and whether it scales with blob size.
