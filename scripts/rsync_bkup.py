@@ -17,7 +17,7 @@ if len(sys.argv) not in (1, 3):
     print(f"usage: {sys.argv[0]} [--now] [<src> <destdir>]")
     sys.exit(0)
 
-src = "starkville.hopto.org:/stor0/bkup"
+src = "strk.xyzw.us:/stor0/bkup"
 dest = "/stor0"
 ssh = "ssh -p 23434"
 if len(sys.argv) == 3:
