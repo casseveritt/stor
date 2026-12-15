@@ -25,3 +25,9 @@ sparse-verification.md for full context):
   becomes part of node-to-node traffic rather than a local tool.
 - Decide default challenge count `K` per blob for the statistical
   confidence argument.
+
+## Reciprocal storage
+
+Design sketch, open questions and build-out plan are in
+[reciprocal-storage.md](reciprocal-storage.md). Its first slice (a local
+challenge on one machine) is the same work as the sample-first plan above.

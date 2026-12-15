@@ -163,7 +163,7 @@ anywhere else.
 ## Untrusted peers: the network protocol variant
 
 For node-to-node traffic with peers that may be adversarial (the
-reciprocal-storage design builds on this), the protocol is kept simpler
+[reciprocal-storage design](reciprocal-storage.md) builds on this), the protocol is kept simpler
 than the cached form above, so that the verifier needs nothing but the
 root and the blob size:
 
