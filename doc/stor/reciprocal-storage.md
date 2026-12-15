@@ -2,7 +2,9 @@
 
 *Status: draft design intent, not a protocol specification. Written
 2026-12-12 to 2026-12-15 in design conversations, and moved into the repo
-so it can grow alongside the code. Items marked **(proposal)** have not
+so it can grow alongside the code. It is self-contained: it does not
+depend on the `contacc` project, and mentions it only as the origin of some
+ideas. Items marked **(proposal)** have not
 been confirmed. The challenge mechanism builds directly on
 [sparse-verification.md](sparse-verification.md), which is developed as a
 separate but dependent stream: what is built there is meant to be reused
@@ -148,13 +150,14 @@ enough is an [open question](#open-questions).
 
 ## Operations
 
-Nodes exchange signed requests, following contacc wherever it already has
-an answer (see [`doc/contacc/spec.md`](../contacc/spec.md)).
+Nodes exchange signed requests. The scheme below is restated in full so
+this document stands alone. Where it was derived from the separate
+`contacc` project, that is noted as its origin only.
 
 | Operation       | Who may call it         | What it does                                                   |
 |-----------------|-------------------------|----------------------------------------------------------------|
 | Node info       | Anyone the node answers | Key, supported versions, address record                        |
-| Invite          | Holder of the code      | A signed, expiring code passed on outside the protocol, like contacc's share tokens |
+| Invite          | Holder of the code      | A signed, expiring code passed on outside the protocol, like a share token |
 | Propose, accept | The two nodes           | Creates a bond whose terms both sign                           |
 | Change          | The two nodes           | New terms, signed by both                                      |
 | End             | Either side             | Starts the notice period                                       |
@@ -163,22 +166,25 @@ an answer (see [`doc/contacc/spec.md`](../contacc/spec.md)).
 | Fetch range     | Anyone the node serves  | A 1 KiB-aligned range with its proof and signature; also used as the challenge |
 | Report          | Node's choice           | Publishes or returns witness reports                           |
 
-**Authorization.** As in contacc, the caller signs the method, path, time
-and a hash of the body with its node key, and the receiver allows five
-minutes of clock difference. No accounts or passwords pass between nodes.
-This protocol also signs the query, the recipient's key and a one-time
-number, so a request cannot be replayed or sent on to another node.
+**Authorization.** The caller signs the string
+`method \n path \n timestamp \n SHA-256(body)` with its Ed25519 node key
+and sends its public key, the timestamp and the signature as request
+headers. The receiver rejects a timestamp more than five minutes from its
+own clock. No accounts or passwords pass between nodes. This protocol also
+signs the query, the recipient's key and a one-time number, so a request
+cannot be replayed or sent on to another node. (Derived from contacc's
+federated request signing.)
 
 **Delivery.** A node keeps retrying a message a partner has not
-acknowledged, and the receiver ignores a repeated ID, as contacc does for
-direct messages.
+acknowledged, and the receiver ignores a repeated message ID, so a retry
+is harmless.
 
 **Addresses.** A stored address changes only on a record signed by the
-node it names, never on a request header. (This is the rule the recent
-contacc origin-address fix enforces.)
+node it names, never on a request header. Letting a header update an
+address would let anyone redirect traffic meant for another node.
 
-**Identity.** Following the repo's axiom, a node is identified by its
-permanent key, never by an address or handle.
+**Identity.** A node is identified by its permanent public key, never by
+an address or handle, which are mutable routing hints.
 
 ## Relationships
 
@@ -206,10 +212,10 @@ is a record that only it can sign.
 
 | Field               | Purpose                                                      |
 |---------------------|--------------------------------------------------------------|
-| Public key          | The node's permanent name (Ed25519, as in contacc)           |
+| Public key          | The node's permanent name (Ed25519)           |
 | Addresses           | Where to reach it now: onion, I2P or direct                  |
 | Sequence number     | A higher number replaces a lower one                         |
-| Time issued and TTL | When to ask again (contacc's default is 4 hours)             |
+| Time issued and TTL | When to ask again (for example 4 hours)             |
 | Signature           | Covers every field above                                     |
 
 - **Asking.** A node returns the record it holds, or asks others, up to a
@@ -218,20 +224,19 @@ is a record that only it can sign.
   for the key it asked about, rejects what it cannot verify and keeps the
   highest sequence number. A relay then cannot forge an address. It can
   withhold a newer one, so ask several.
-- **Caching.** Look in your own cache first, then ask nodes you know, as
-  contacc does before falling back to its registry. An expired record is
-  still a useful hint.
+- **Caching.** Look in your own cache first, then ask nodes you know. An
+  expired record is still a useful hint.
 - **Moving.** A node sends its new record to its partners, and again at
   startup.
 
 A lookup can fail if nobody within reach has the record. It also tells the
 nodes asked who you are looking for.
 
-The difference from contacc is who signs a record. There the registry
-signs it; here the node does, so no server has to be trusted. contacc's
-delegation certificate (a permanent identity key kept offline signs an
-expiring certificate for the key the running node uses) would help
-recovery, since a lost node key could then be replaced without breaking
+Here the node signs its own record, so no server has to be trusted. (In
+contacc, where this scheme was derived, a central registry signs records
+instead.) A delegation certificate would help recovery: a permanent
+identity key kept offline signs an expiring certificate for the key the
+running node uses, so a lost node key can be replaced without breaking
 bonds. Per the [Scope](#scope) rule, it belongs to an optional layer above
 this one, not to the storage protocol.
 
@@ -306,11 +311,11 @@ from any *k* others and encrypts it with a new key. Redundancy stays
 reduced until the owner comes online. Whether a trusted friend could
 repair without reading the data is an [open question](#open-questions).
 
-**Keys on disk.** Keys and the manifest on your own disk are protected as
-in contacc: a passphrase goes through Argon2id to derive separate keys.
-contacc also escrows the identity key, encrypted under a passphrase, with
-its registry. Here partners could hold that copy, so recovery needs only
-the passphrase and a partner's key. A partner could then try guessing
+**Keys on disk.** Keys and the manifest on your own disk are protected by
+a passphrase run through Argon2id to derive separate keys. The identity
+key could also be escrowed, encrypted under a passphrase, with partners
+(contacc escrows it with its registry), so recovery needs only the
+passphrase and a partner's key. A partner could then try guessing
 offline, so the passphrase must be a strong one.
 
 ## Changing assumptions
@@ -325,13 +330,13 @@ sketch are defaults, not constants.
 | Challenge unit           | 1 KiB BLAKE3 chunk (fixed by BLAKE3) | n/a                    |
 | Atom size                | Local choice of the storing node | Nowhere on the wire        |
 | Fragment size, *k*, *n*  | Set per file                     | Manifest                   |
-| Encryption               | AES-256-GCM, as in contacc **(proposal; see below)** | Manifest |
+| Encryption               | AES-256-GCM **(proposal; see below)** | Manifest |
 | Key and signature type   | Ed25519                          | Public key and each signature |
 | Message format           | Version 1                        | Every message              |
 
 - **Agreeing.** Two nodes state what they support when they bond, and use
   what both understand.
-- **Extending.** Unknown optional fields are ignored, as in contacc's spec.
+- **Extending.** Unknown optional fields are ignored.
   Signatures still cover them. An unknown required feature is refused.
 - **Migrating.** Old data stays readable under its recorded choices. The
   owner moves it by re-encoding and uploading new fragments, as in a
@@ -405,9 +410,9 @@ the manifest and recovery.
 - [ ] **Defaults:** fragment size, *n* and *k*, notice and grace periods.
 - [ ] **Placement:** how fragments are spread across distinct locations,
   and how much more the important files weigh.
-- [ ] **Implementation:** part of contacc and stor, or its own project?
-  (A fragment is already a plain `stor` blob, which argues for building the
-  storage layer in `stor`.)
+- [ ] **Implementation:** part of `stor`, or its own project? (A fragment
+  is already a plain `stor` blob, which argues for building it in `stor`.
+  It should not depend on contacc.)
 - [ ] **Legal exposure:** what does a host risk by storing data it cannot
   read?
 
@@ -437,10 +442,10 @@ Each slice is a thin vertical cut, in the priority order above:
    encrypts and keeps the manifest.
 5. **Strangers.** Anonymous brokering, witnesses and local trust.
 
-Reuse from contacc where it already has an answer: signed requests, address
-records, key storage with Argon2id, share tokens and message delivery.
-Reuse from `stor`: the content-addressed store and the sparse-verification
-metadata.
+Derived from contacc, by copying and attributing rather than depending on
+it: request signing, signed address records, passphrase key storage with
+Argon2id, share tokens and message delivery. Built on `stor`: the
+content-addressed store and the sparse-verification metadata.
 
 *Background: the new Freenet could carry discovery and signed reports, but
 it does not provide anonymity itself
