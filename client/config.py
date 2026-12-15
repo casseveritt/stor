@@ -35,6 +35,7 @@ class ClientConfig:
     node_key: NodeKey | None = None
     internal_token: str | None = None
     own_node_id: str | None = None
+    registry_public_key: str | None = None  # checks records peers give us
 
     @classmethod
     def load(cls, path: str | Path) -> "ClientConfig":
@@ -64,6 +65,7 @@ class ClientConfig:
             node_key=node_key,
             internal_token=data.get("internal_token"),
             own_node_id=data.get("own_node_id"),
+            registry_public_key=data.get("registry_public_key"),
         )
 
     @staticmethod
@@ -91,6 +93,8 @@ class ClientConfig:
             data["internal_token"] = self.internal_token
         if self.own_node_id:
             data["own_node_id"] = self.own_node_id
+        if self.registry_public_key:
+            data["registry_public_key"] = self.registry_public_key
         Path(path).write_text(json.dumps(data, indent=2) + "\n")
 
 

@@ -4,8 +4,9 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from .auth import FederatedSigDep, OptionalAuthDep
+from .auth import FederatedSigDep, OptionalAuthDep, fill_node_id
 from .db import now_ns
+from .peer_identity import registered_node
 
 router = APIRouter()
 
@@ -20,40 +21,18 @@ async def _reactor(identity, request: Request) -> str | None:
     if not pub_key_header:
         return None
     db = request.app.state.db
-    row = db.execute("SELECT node_id, server_url FROM users WHERE public_key = ?", (pub_key_header,)).fetchone()
-    origin = request.headers.get("X-Origin-Server", "")
+    row = db.execute(
+        "SELECT node_id, server_url, relationship FROM users WHERE public_key = ?", (pub_key_header,)
+    ).fetchone()
     if not row:
         # Unknown key — only allow if signature was verified
         if not getattr(request.state, "sig_verified", False):
             return None
-        if origin:
-            try:
-                import httpx as _httpx
-                nr = await _httpx.AsyncClient().get(origin.rstrip("/") + "/node", timeout=3.0)
-                if nr.is_success:
-                    nid = nr.json().get("node_id") or nr.json().get("user_id")
-                    if nid:
-                        return nid
-            except Exception:
-                pass
-        return pub_key_header  # verified signature, use public key as fallback identity
-    node_id, server_url = row
-    if node_id:
-        return node_id
-    # Known contact but node_id not yet stored — fetch it on the fly.
-    if server_url or origin:
-        try:
-            import httpx as _httpx
-            nr = await _httpx.AsyncClient().get((server_url or origin).rstrip("/") + "/node", timeout=3.0)
-            if nr.is_success:
-                nid = nr.json().get("node_id") or nr.json().get("user_id")
-                if nid:
-                    db.execute("UPDATE users SET node_id = ? WHERE public_key = ?", (nid, pub_key_header))
-                    db.commit()
-                    return nid
-        except Exception:
-            pass
-    return None
+        found = await registered_node(request.app, request.headers.get("X-Origin-Server", ""), pub_key_header)
+        # Unproven node_id: the public key is the identity.
+        return found[0] if found else pub_key_header
+    node_id, server_url, relationship = row
+    return node_id or await fill_node_id(request.app, pub_key_header, server_url, relationship)
 
 
 def get_reactions(db, post_id: str, comment_id: str, viewer: str) -> list[dict]:

@@ -21,6 +21,7 @@ from typing import Annotated
 
 from cryptography.exceptions import InvalidSignature
 from .db import NS, now_ns
+from .peer_identity import node_info, registered_node
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from fastapi import Depends, Header, HTTPException, Request, status
 
@@ -169,6 +170,43 @@ def sign_federated_request(private_key, method: str = "POST", path: str = "", bo
     return {"X-Public-Key": pub_b64, "X-Timestamp": ts, "X-Signature": sig}
 
 
+def origin_canonical(node_id: str, timestamp: str, origin: str) -> str:
+    """Message behind X-Origin-Signature: node_id says it is reachable at origin."""
+    return f"contacc:origin:{node_id}:{timestamp}:{origin}"
+
+
+async def fill_node_id(app, public_key: str, server_url: str, relationship: str) -> str | None:
+    """Look up and store the node_id of a stored user that has none yet."""
+    if not server_url:
+        return None
+    if relationship == 'contact':
+        # The owner chose this address, so the node there may name itself.
+        info = await node_info(server_url, public_key)
+        node_id = info and (info.get("node_id") or info.get("user_id"))
+    else:
+        found = await registered_node(app, server_url, public_key)
+        node_id = found and found[0]
+    if node_id:
+        app.state.db.execute("UPDATE users SET node_id = ? WHERE public_key = ?", (node_id, public_key))
+        app.state.db.commit()
+    return node_id or None
+
+
+async def _signed_by(request: Request, public_key_b64: str) -> bool:
+    """True if the request carries a current signature by public_key_b64."""
+    try:
+        timestamp = request.headers.get("X-Timestamp", "")
+        if abs(time.time() - int(timestamp)) > FEDERATED_TIMESTAMP_TOLERANCE:
+            return False
+        body_hash = hashlib.sha256(await request.body()).hexdigest()
+        canonical = f"{request.method}\n{request.url.path}\n{timestamp}\n{body_hash}"
+        key = Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key_b64 + "=="))
+        key.verify(base64.b64decode(request.headers.get("X-Signature", "") + "=="), canonical.encode())
+        return True
+    except Exception:
+        return False
+
+
 # ── FastAPI dependencies ──────────────────────────────────────────────────────
 
 _GUEST = TokenIdentity(is_owner=False)
@@ -273,28 +311,21 @@ async def get_identity_or_federated(
         "SELECT public_key, server_url, node_id, relationship FROM users WHERE public_key = ?", (pub_key_header,)
     ).fetchone()
     if not row:
-        # Unknown key — try to verify it against the origin server on the fly.
-        origin = request.headers.get("X-Origin-Server", "")
-        if not origin:
+        # Unknown key. Check it signed this request before contacting anyone,
+        # then have the registry confirm which node_id it holds.
+        if not await _signed_by(request, pub_key_header):
             return _GUEST
-        try:
-            import httpx as _httpx
-            nr = await _httpx.AsyncClient().get(origin.rstrip("/") + "/node", timeout=5.0)
-            if not nr.is_success:
-                return _GUEST
-            node_data = nr.json()
-            if node_data.get("public_key") != pub_key_header:
-                return _GUEST  # claimed key doesn't match the server's actual key
-            node_id = node_data.get("node_id") or node_data.get("user_id")
-            # Key verified — register as 'external' (not a contact; won't pass contact-level ACL).
-            db.execute(
-                "INSERT OR IGNORE INTO users (server_url, name, handle, public_key, node_id, relationship) VALUES (?, ?, ?, ?, ?, 'external')",
-                (origin, node_data.get("handle") or origin, node_data.get("handle") or "", pub_key_header, node_id),
-            )
-            db.commit()
-            row = (pub_key_header, origin, node_id, 'external')
-        except Exception:
+        found = await registered_node(request.app, request.headers.get("X-Origin-Server", ""), pub_key_header)
+        if not found:
             return _GUEST
+        node_id, url, info = found
+        # Registered as 'external': not a contact, won't pass contact-level ACL.
+        db.execute(
+            "INSERT OR IGNORE INTO users (server_url, name, handle, public_key, node_id, relationship) VALUES (?, ?, ?, ?, ?, 'external')",
+            (url, info.get("handle") or url, info.get("handle") or "", pub_key_header, node_id),
+        )
+        db.commit()
+        row = (pub_key_header, url, node_id, 'external')
 
     timestamp_str = request.headers.get("X-Timestamp", "")
     signature_b64 = request.headers.get("X-Signature", "")
@@ -319,19 +350,7 @@ async def get_identity_or_federated(
     node_id = row[2]
     relationship = row[3] or 'external'
     if not node_id:
-        origin = request.headers.get("X-Origin-Server", "") or row[1]
-        if origin:
-            try:
-                import httpx as _httpx
-                nr = await _httpx.AsyncClient().get(origin.rstrip("/") + "/node", timeout=5.0)
-                if nr.is_success:
-                    nd = nr.json()
-                    node_id = nd.get("node_id") or nd.get("user_id")
-                    if node_id:
-                        db.execute("UPDATE users SET node_id = ? WHERE public_key = ?", (node_id, pub_key_header))
-                        db.commit()
-            except Exception:
-                pass
+        node_id = await fill_node_id(request.app, pub_key_header, row[1], relationship)
     if not node_id:
         return _GUEST
     return TokenIdentity(is_owner=False, node_id=node_id, is_contact=(relationship == 'contact'))
@@ -406,10 +425,9 @@ async def verify_federated_signature(request: Request) -> None:
         return
     origin = request.headers.get("X-Origin-Server", "")
     db = request.app.state.db
-    row = db.execute("SELECT public_key, server_url FROM users WHERE public_key = ?", (pub_key_header,)).fetchone()
-    if row and origin and row[1] != origin:
-        db.execute("UPDATE users SET server_url = ? WHERE public_key = ?", (origin, pub_key_header))
-        db.commit()
+    row = db.execute(
+        "SELECT public_key, server_url, node_id FROM users WHERE public_key = ?", (pub_key_header,)
+    ).fetchone()
 
     timestamp_str = request.headers.get("X-Timestamp", "")
     signature_b64 = request.headers.get("X-Signature", "")
@@ -459,6 +477,20 @@ async def verify_federated_signature(request: Request) -> None:
         request.state.sig_verified = True
     except (InvalidSignature, Exception):
         raise HTTPException(status_code=401, detail="Invalid federated signature")
+
+    # Move the contact only on an address it signed itself. The request signature
+    # does not cover X-Origin-Server, so anyone who sees a request can change it.
+    _, stored_url, node_id = row
+    origin_sig_b64 = request.headers.get("X-Origin-Signature", "")
+    if not (origin and origin != stored_url and node_id and origin_sig_b64):
+        return
+    try:
+        pub_key.verify(base64.b64decode(origin_sig_b64 + "=="),
+                       origin_canonical(node_id, timestamp_str, origin).encode())
+    except (InvalidSignature, ValueError):
+        return
+    db.execute("UPDATE users SET server_url = ? WHERE public_key = ?", (origin, pub_key_header))
+    db.commit()
 
 
 FederatedSigDep = Annotated[None, Depends(verify_federated_signature)]

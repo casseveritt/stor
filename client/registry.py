@@ -22,6 +22,11 @@ import httpx
 
 log = logging.getLogger("contacc")
 
+# What the registry's signature covers (registry/main.py _sign_record), plus the
+# signature itself. Anything else in a peer's copy could have been changed by it.
+_SIGNED_FIELDS = ("node_id", "server_url", "handle", "display_name",
+                  "queried_at", "registry_signature")
+
 class RegistryLookup:
     TTL = 4 * 3600      # serve from cache if younger than this
     MAX_AGE = 8 * 3600  # reject peer-served records older than this
@@ -32,11 +37,19 @@ class RegistryLookup:
         self._get_registry_url = lambda: ""
         self._get_contacts = lambda: []
         self._get_db = lambda: None
+        self._load_key = lambda: None
+        self._save_key = lambda key: None
 
-    def init(self, *, get_registry_url, get_contacts, get_db):
+    def init(self, *, get_registry_url, get_contacts, get_db, load_key=None, save_key=None):
         self._get_registry_url = get_registry_url
         self._get_contacts = get_contacts
         self._get_db = get_db
+        self._load_key = load_key or self._load_key
+        self._save_key = save_key or self._save_key
+
+    def _key(self) -> str | None:
+        """The registry's signing key: fetched this run, else the last one saved."""
+        return self._pub_key or self._load_key()
 
     async def _ensure_pub_key(self):
         if self._pub_key:
@@ -48,15 +61,17 @@ class RegistryLookup:
                 pk = r.json().get("public_key")
                 if pk:
                     self._pub_key = pk
+                    if pk != self._load_key():
+                        self._save_key(pk)
         except Exception:
             pass
 
     # ── verification ─────────────────────────────────────────────────────────
 
     def _verify(self, record: dict) -> bool:
-        pub_b64 = self._pub_key
+        pub_b64 = self._key()
         if not pub_b64:
-            return True  # accept provisionally until we have the key
+            return False
         queried_at = record.get("queried_at")
         sig = record.get("registry_signature")
         if not queried_at or not sig:
@@ -136,8 +151,9 @@ class RegistryLookup:
                 if r.is_success:
                     rec = r.json()
                     qt = rec.get("queried_at", 0)
-                    if now - qt < self.MAX_AGE and self._verify(rec):
-                        return rec
+                    # A genuine signature on some other node's record proves nothing.
+                    if rec.get("node_id") == node_id and now - qt < self.MAX_AGE and self._verify(rec):
+                        return {k: rec[k] for k in _SIGNED_FIELDS if k in rec}
             except Exception:
                 pass
             return None
