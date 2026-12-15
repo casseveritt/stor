@@ -127,8 +127,8 @@ pad the last segment of a large file. Small files are a separate case (see
 
 ## Atoms, stripes and the index
 
-**Proposal, not yet agreed.** It follows from the measurements and from the
-filesystem model above.
+**Agreed in principle (2026-12-15); the details below are still open.** It
+follows from the measurements and from the filesystem model above.
 
 1. **Pack.** The owner's gateway packs file data into a stream of 1 MiB
    atoms. Large files span many atoms. Small files share atoms. It
@@ -570,8 +570,7 @@ the manifest and recovery.
 - [ ] **Atom size:** 1 MiB is the shared default for now. Vet it against
   the real mix of small and large files (see
   [Vetting the 1 MiB atom](#vetting-the-1-mib-atom)).
-- [ ] **Atoms, stripes and the index:** pack small files into shared atoms,
-  stripe *k* atoms into *n*, and keep files as extents in an index (see
+- [ ] **Atom, stripe and index details:** the layering itself is agreed (see
   [Atoms, stripes and the index](#atoms-stripes-and-the-index)). Settle key
   handling, the cleaner and the index format.
 - [ ] **Legal exposure:** what does a host risk by storing data it cannot
