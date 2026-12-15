@@ -20,8 +20,10 @@ sparse-verification.md for full context):
 - Finalize the sidecar storage schema (sqlite table keyed by `b3sum`,
   alongside the existing `relpaths`/`verify.db` pattern).
 - Atom size: 1 MiB is now the shared default with reciprocal-storage.md,
-  recorded per blob in the sidecar. Vet it by measuring the catalog's size
-  distribution (share of files and bytes under 1 MiB, largest files).
+  recorded per blob in the sidecar. Measured on the p.local catalog
+  (304,969 blobs, 1,952 GB): 77.5% of files but only 1.8% of bytes fit in
+  one atom, and 1,534 files over 256 MiB hold 74.5% of the bytes. See
+  reciprocal-storage.md.
 - Hosted fragments (held for other nodes) need a separate store root, so
   `orphans.py` and `rsync_bkup.py` leave them alone; see the reconciliation
   table in reciprocal-storage.md.

@@ -112,7 +112,10 @@ A fragment is then an ordinary blob in `stor`'s existing layout
 (`files/<hash[:2]>/<hash>`), so the store described in
 [current-state.md](current-state.md) can hold fragments unchanged.
 
-Fragment size is set per file and recorded in the manifest. A file larger
+*(The proposal in [Atoms, stripes and the
+index](#atoms-stripes-and-the-index) would replace the per-file fragment
+size below with fixed 1 MiB atoms.)* Fragment size is set per file and
+recorded in the manifest. A file larger
 than *k* times that size is cut into segments, each coded into its own *n*
 fragments. Small fragments repair and move more easily; large ones mean
 fewer hashes to track.
@@ -120,7 +123,53 @@ fewer hashes to track.
 Hosts see fragment sizes, so an unusual size can help identify which
 fragments belong together. Software should default to one common size and
 pad the last segment of a large file. Small files are a separate case (see
-[Small files](#small-files-and-bundling)).
+[Small files](#small-files-and-the-index-layer)).
+
+## Atoms, stripes and the index
+
+**Proposal, not yet agreed.** It follows from the measurements and from the
+filesystem model above.
+
+1. **Pack.** The owner's gateway packs file data into a stream of 1 MiB
+   atoms. Large files span many atoms. Small files share atoms. It
+   records the extents in the index.
+2. **Stripe.** Every *k* atoms form a stripe, and erasure coding turns a
+   stripe into *n* atoms. With *k* = 1 this is plain copies. Each of the
+   *n* atoms goes to a different node.
+3. **Encrypt.** Each coded atom is encrypted separately, with its own key.
+   The ciphertext is exactly one atom, and its name is its BLAKE3 root.
+4. **Index.** The index records, per stripe, the *n* roots, and where each
+   file's extents lie in the data atoms. The index is packed and stored the
+   same way, so it is backed up like everything else. The only thing the
+   owner must keep is the root of the index and the secret that unlocks it.
+
+What this changes compared with the earlier sketch:
+
+- **Fragment size is no longer a per-file parameter.** Every stored object
+  is one atom. The old per-file fragment size and segment cutting are
+  replaced by the stripe.
+- **The upper tree is the index.** There is no separate tree above the
+  atoms to cache or fetch. The owner already holds each atom's root in the
+  index, so verifying an atom needs only the in-atom proof.
+- **Hosts may pack locally.** Because the wire addresses atoms by root, a
+  host can keep millions of atoms in a few pack files and does not need one
+  filesystem object per atom. That is a local choice.
+- **Accounting is in atoms.** The space a bond reserves is a number of
+  atoms, which is how a filesystem counts blocks.
+
+Open points: whether keys are stored per atom or derived from a master
+secret and the atom's stripe position (smaller index, but nonces need
+care); how large the index gets (305,000 files at roughly 44 bytes per
+extent is only about 13 MB, and about 3.7 million atom roots at two-fold
+redundancy is about 120 MB); how stripes and the cleaner interact with
+bonds that end; and whether the chunk-level code from sparse-verification
+transfers directly (it should, since a one-atom blob is the simplest case).
+
+This also leaves `sparse-verification.md` intact for its own purpose. There
+the atoms are regions of a plaintext file inside one BLAKE3 tree, which
+serves checking one's own replicas. Reciprocal atoms are independent
+ciphertext blobs, so their hashes are separate, but the chunk, path and
+signature code is the same.
 
 ## Contracts and accounting
 
@@ -372,7 +421,7 @@ Where the two disagree, this is the resolution proposed here.
 | Verifier cache | The verifier keeps the upper tree | The verifier needs only root and size; the server keeps the tree | Both work with the same response, which carries the path to the root. The cache is optional on the verifier side. |
 | Threat model | Benign: checking one's own replicas | Adversarial peers | Same mechanism. The untrusted-peer variant adds signed responses and distinct blobs per owner. |
 | Sidecar for small blobs | One row per atom | None needed for a blob of one atom | A blob of at most 1 MiB is a single atom whose hash is its root, so it needs no sidecar rows. |
-| Padding to a common size | n/a | Pad the last segment | Applies to large files only. See below. |
+| Padding to a common size | n/a | Pad the last segment | Replaced by packing files into shared atoms through an index (below). |
 
 ### Vetting the 1 MiB atom
 
@@ -393,27 +442,69 @@ loss is located.
   file has only 10 chunks, so a handful of challenges covers it entirely.
   The atom size is not the problem here. The per-object cost is: each
   fragment is its own blob, request, manifest record and filesystem block.
-- **Still to measure.** Take the catalog's actual size distribution (the
-  `size` column, via `sizelist.py` or a query): the share of files and of
-  bytes under 1 MiB, and the largest files. Then estimate the manifest size
-  (roughly 100 bytes per fragment, so 305,000 files at 3 fragments each is
-  about 90 MB) and the per-challenge read cost on the slowest node class we
-  care about. If most bytes sit in large files, 1 MiB is right and small
-  files are only an overhead issue.
+- **Measured.** The catalog on `p.local` (the `db` file, last modified
+  2026-08-10) has 424,551 rows over 304,969 distinct blobs and 1,952 GB. All
+  sizes are recorded.
 
-### Small files and bundling
+  | Size | Files | Share of files | Bytes | Share of bytes |
+  |------|------:|---------------:|------:|---------------:|
+  | up to 4 KiB | 96,234 | 31.6% | 0.1 GB | 0.0% |
+  | 4 to 64 KiB | 49,623 | 16.3% | 1.4 GB | 0.1% |
+  | 64 KiB to 1 MiB | 90,356 | 29.6% | 33.9 GB | 1.7% |
+  | 1 to 16 MiB | 64,152 | 21.0% | 239.9 GB | 12.3% |
+  | 16 to 256 MiB | 3,070 | 1.0% | 222.8 GB | 11.4% |
+  | over 256 MiB | 1,534 | 0.5% | 1,454.0 GB | 74.5% |
 
-Many small files cost more in objects and round trips than in bytes. Packing
-them into larger objects before encoding would help, but it should not be
-required. The protocol sees only fragments, so a **bundle is just a file**
-to it. The owner or gateway may pack small files into one segment, and the
-manifest then records for each file its bundle, offset and length. Nothing
-in the protocol, the store or the challenges needs to know. Without
-bundling, a small file is stored as small fragments, with two costs: each is
-a separate object, and its size is visible to hosts. Padding every small
-file up to an atom would hide the size but waste far more space than it
-saves, so padding is applied to a bundle if one is used, and otherwise not
-at all.
+  The median file is 81 KB, the 90th percentile 3.1 MB, the 99th 43.6 MB,
+  and the largest 18.8 GB. So 77.5% of files fit in one atom but hold only
+  1.8% of the bytes (35 GB), while 1,534 files hold three quarters of them.
+  Space and verification cost are therefore set by the large files, and the
+  object count by the small ones.
+- **What that says about a 1 MiB atom.** The sidecar for all files over one
+  atom is 1.87 million atom hashes, about 60 MB, or about 120 MB with the
+  tree above them. If every file started in its own atom and was padded to
+  it, the atoms would total 2,203 GB, 12.9% more than the data, almost all
+  of it waste in the 236,000 small files. Packed with no waste there would
+  be 1.86 million atoms. Rounding to ordinary 4 KiB filesystem blocks costs
+  0.04%. So 1 MiB atoms are fine for the large files, and padding small
+  files to an atom is not acceptable, which is the argument for packing
+  them (next section).
+
+### Small files, and the index layer
+
+The measurement above says that padding small files is wasteful and that
+unpacked small files cost many objects. Filesystems solved this long ago:
+fixed-size blocks underneath, and an index that says which byte ranges of
+which blocks make up each file (extents, packed tails, inline data). Backup
+tools such as restic, borg and Kopia, and git's packfiles, do the same
+thing with packs and an index. So the proposal is the same shape.
+
+- **Underneath, only atoms.** Storage, hosting, challenges and reciprocation
+  see 1 MiB atoms and nothing else. A node does not know what files an atom
+  holds.
+- **Above, an index.** Files are *subregions* of atoms: for each file, a list
+  of extents (atom, offset, length), plus its plaintext hash and
+  attributes. A large file takes whole atoms in order. A small file is a
+  subregion of one atom, shared with other small files. The index is itself
+  stored as atoms, so the manifest is the index plus a pointer to its root.
+- **Not required.** The index also allows the simple case: every file
+  starts on an atom boundary and nothing is packed. Packing is an
+  optimization an owner or gateway may turn on, not something the protocol
+  or the store needs.
+
+Consequences to settle (see [Atoms, stripes and
+the index](#atoms-stripes-and-the-index)):
+
+- Atoms are immutable and named by hash, so changing or deleting a file
+  writes a new extent. Atoms that nothing references are reclaimed by a
+  cleaner that rewrites half-empty atoms, as a log-structured filesystem
+  does. Reclaiming means telling partners to delete, so it ties into the
+  bond's reserved space.
+- Sizes visible to hosts are uniform. Every atom is 1 MiB except possibly
+  the last of a stripe, so the fingerprinting concern about unusual
+  fragment sizes largely goes away.
+- Challenges are simpler. An atom is a one-atom blob whose hash is its
+  root, so a proof is at most 10 sibling hashes and needs no tree above it.
 
 ## Hardware and bandwidth
 
@@ -479,8 +570,10 @@ the manifest and recovery.
 - [ ] **Atom size:** 1 MiB is the shared default for now. Vet it against
   the real mix of small and large files (see
   [Vetting the 1 MiB atom](#vetting-the-1-mib-atom)).
-- [ ] **Small files:** how to treat files much smaller than an atom without
-  making bundling a requirement (see [Small files](#small-files-and-bundling)).
+- [ ] **Atoms, stripes and the index:** pack small files into shared atoms,
+  stripe *k* atoms into *n*, and keep files as extents in an index (see
+  [Atoms, stripes and the index](#atoms-stripes-and-the-index)). Settle key
+  handling, the cleaner and the index format.
 - [ ] **Legal exposure:** what does a host risk by storing data it cannot
   read?
 
