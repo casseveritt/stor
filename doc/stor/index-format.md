@@ -226,3 +226,41 @@ fine, since those are storage-only nodes and never hold the index.
   compute, `(atom, offset)` simpler to read.
 - How the cleaner picks atoms to rewrite, and what it does to the logical
   numbering.
+
+## Review notes (2026-12-15)
+
+Two things worth resolving before calling this agreed -- both would bite a
+packer or reader built against the schema as written:
+
+- **`b3sum`/`root` type mismatch with the existing catalog.** The real
+  production database stores `relpaths.b3sum` as a 64-character hex
+  **TEXT** string (checked directly against `/stor0/bkup/db`), but `files`,
+  `extents` and `pieces` here all specify `b3sum`/`root` as 32-byte raw
+  **BLOB**. Since `relpaths` is kept unchanged, any lookup or join between
+  it and the new tables needs an explicit hex<->blob conversion that isn't
+  mentioned anywhere. Simplest fix: use TEXT hex strings in the new tables
+  too, matching `relpaths` and every existing tool. This roughly doubles
+  the space `b3sum`/`root` columns need (and the `files`/`pieces` row
+  estimates in [Size](#size) with them), but that still stays well within
+  "several hundred MB... fine" once added up. Keeping BLOB for compactness
+  is also a legitimate choice, as long as the conversion layer is designed
+  and documented, not left implicit.
+- **"Reading a file" step 3 assumes `k` is a single global constant, but
+  `stripes` records `k` per row.** `atom mod k` / `atom div k` only
+  locates the right stripe if every stripe shares the same `k`. If `k` is
+  actually meant to vary over time (plausible, given "Changing
+  assumptions" in reciprocal-storage.md expects defaults to change), that
+  division is wrong -- finding a logical atom's stripe needs an actual
+  stripe-boundary lookup (e.g. a running atom count at each stripe's
+  start), not arithmetic. If `k` is in fact meant to be a true constant
+  for the archive's lifetime, storing it per-stripe is misleading and it
+  belongs in `meta` instead, with `stripes` only needing to record `n`
+  (or nothing, if `n` is constant too).
+
+One clarifying question, not necessarily a problem: **is `files` meant to
+be distinct from `relpaths`, or just derivable from it?** `select distinct
+b3sum, size from relpaths` already gives exactly what `files` stores. If
+`files` is meant to track something `relpaths` doesn't -- e.g. "has
+actually been packed into atoms, extents exist" as distinct from "is in
+the plaintext catalog" -- that's a real and useful distinction, just not
+stated here.
