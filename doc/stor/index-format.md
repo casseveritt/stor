@@ -147,7 +147,7 @@ existing column needs a new version.
 
 The index is one SQLite file. It is stored like any other file: packed into
 atoms, striped and encrypted, with its own rows. Those rows cannot live in
-the file they describe, so they are kept in a small separate record, the
+the file they describe, so they are kept in a separate record, the
 **superblock**, as a filesystem keeps one:
 
 | Field | Meaning |
@@ -158,9 +158,21 @@ the file they describe, so they are kept in a small separate record, the
 | pieces | for each stripe, each piece's position, root, salt and holder |
 | index size | in bytes, so the end of the last atom is known |
 
-The superblock is a few hundred bytes to a few KB. It is the only thing that
-must be found again after a total loss. How it is stored, protected and
-located is the **recovery** question and is deliberately not decided here.
+The superblock is tens of KB for the current archive (the index is about 400
+data atoms, so around 800 pieces at roughly 80 bytes each). It is stored as
+an **ordinary atom** on each partner, so it is replicated, challenged and
+counted in reserved space like any other. Each partner's copy is a distinct
+ciphertext with its own salt.
+
+What must be found again after a total loss is the newest superblock. That
+is the job of the **slot** in the protocol (see
+[reciprocal-storage.md](reciprocal-storage.md)): each partner holds one small
+encrypted, signed item for the owner, containing the generation and the
+root, salt and holder of that partner's copy of the newest superblock. The
+slot is the mutable pointer, as a git branch head is. The superblock atoms
+are the immutable objects it points to. How many old generations to keep, of
+the slot at a partner and of the superblock and index atoms, is policy for
+each node and not part of the format.
 
 ## Size
 

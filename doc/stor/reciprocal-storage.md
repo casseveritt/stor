@@ -298,6 +298,8 @@ this document stands alone. Where it was derived from the separate
 | Store, delete   | Bond partner            | Adds or removes a fragment within the reserved space           |
 | List            | Bond partner            | What the node holds for the caller                             |
 | Fetch range     | Anyone the node serves  | A 1 KiB-aligned range with its proof and signature; also used as the challenge |
+| Slot put        | The owner, via a bond   | Stores one small signed, encrypted item, only if its generation is higher than the one held |
+| Slot get        | The owner, via a bond   | Returns the latest item held. Used to find the newest superblock after losing everything |
 | Report          | Node's choice           | Publishes or returns witness reports                           |
 
 **Authorization.** The caller signs the string
@@ -434,12 +436,26 @@ node's record counts bytes kept over time, not only uptime.
 which node holds it. The starting proposal is to publish only node,
 outcome, size range and date, and to show signed evidence on request.
 
-**Recovery starts from one secret kept offline (proposal).** It restores
-the node's identity and unlocks the manifest, which is itself stored in the
-system. The proposal is that each partner keeps a copy. A few partners'
-keys, written down with the secret, let you resolve their addresses
-through any node you can reach. The grace period must be long enough to get
-a replacement machine running.
+**Recovery starts from one secret kept offline (proposal, leaning agreed
+2026-12-15).** The secret never changes. From it come the master key for
+atoms, the node's identity key, and the key that protects the slot. The part
+that does change, the pointer to the newest superblock, is kept by partners
+in a **slot** (see [Operations](#operations)), as a git branch head points at
+the newest commit. The slot holds only a small encrypted, signed pointer:
+the generation, and the root, salt and holder of the superblock atom. The
+superblock itself is an ordinary atom (see
+[index-format.md](index-format.md)), stored on partners like any other.
+
+To recover: derive the keys from the secret and become the same node again;
+ask any partner for its slot; check the signature; take the highest
+generation from all that answer; fetch the superblock atom by its root;
+decrypt it; and read the index. A few partners' public keys, written down
+with the secret, let you resolve their addresses through any node you can
+reach. A partner can withhold a slot or return an old one, but cannot forge
+a newer one, which is why you ask several. How many older indexes and
+superblocks to keep, and so how far back a stale answer can still restore, is
+each node's own policy. The grace period must be long enough to get a
+replacement machine running.
 
 **Repair is not a protocol feature.** The storage layer has no repair
 operation. A loss shows up as failed challenges, and a repair is an
@@ -644,8 +660,10 @@ and repair](#trust-recovery-and-repair)).
   [index-format.md](index-format.md). Still to agree, and above the
   protocol. Recovery of its superblock is separate. Also its versioning, and
   how often partners get a new copy.
-- [ ] **Recovery:** a secret written down, or a passphrase with escrow held
-  by partners?
+- [ ] **Recovery:** the secret and the partner-held slot are proposed above.
+  Still to settle: the slot's size limit and how many old versions a
+  partner keeps, and whether to also allow a passphrase for a local copy of
+  the secret.
 - [ ] **Maintenance (policy above the protocol):** how often to challenge,
   when an atom counts as lost, when and how fast to repair, and how the
   owner is told.
