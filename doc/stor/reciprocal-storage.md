@@ -171,6 +171,55 @@ serves checking one's own replicas. Reciprocal atoms are independent
 ciphertext blobs, so their hashes are separate, but the chunk, path and
 signature code is the same.
 
+### Presenting the store: CLI and FUSE
+
+Today a file in the store is a standalone object (`files/<hh>/<hash>`), so
+the browsable tree is built from hard links and costs nothing to read.
+Packed into atoms, a file is a list of extents, so something has to read
+the index, fetch the atoms, decrypt and slice. Backup tools settled on the
+same answer: a command line for writing and exporting, and a read-only
+mount for browsing (`restic mount` and `borg mount` work this way).
+
+- **CLI.** `ls` and `find` over the catalog, `stat`, `put` (add files and
+  directories), `get` (one file, or a subtree, to a directory), `verify`
+  (read back and check against the plaintext hash, which the catalog already
+  holds) and `export` (materialize a subtree, replacing the hard-link
+  mirror). Scriptable, and the first thing to build, since it exercises the
+  index end to end.
+- **FUSE, read-only.** Paths come from the catalog, and a read at an offset
+  maps through the extents to the atoms. Atoms are 1 MiB, so one fetched
+  atom is also a natural read-ahead and cache unit. Writes stay on the CLI,
+  because atoms are immutable and content-addressed, which suits adding
+  data and does not suit in-place edits. `fusestor.py` today serves a
+  prebuilt directory through an unmaintained binding, so this is a new
+  program, not a port.
+- **Same index for both.** Both read the same catalog and extent tables, so
+  the CLI's `get` and the mount's `read` share one code path.
+
+### Converting the existing archive
+
+The archive is 304,969 blobs, 1,952 GB. Conversion reads each file once,
+packs it into atoms, writes the extents, and leaves the existing `relpaths`
+catalog as it is. Notes:
+
+- The plaintext hash stays the file's identity, so dedup carries over and
+  the conversion checks itself: every converted file is read back and its
+  hash compared with the catalog's.
+- It must be resumable and must not delete or alter the old store until the
+  new one has been verified.
+- Packing order matters for browsing. Placing small files from the same
+  directory together keeps a directory listing and a read of its files
+  within few atoms.
+- The conversion reads the whole archive, as the full-catalog sidecar run
+  in the sparse-verification plan would. Do them in one pass, not two.
+- While old unconverted copies exist on other hosts (`strk`, `log`, `p`,
+  `cami`, the Seagate drive), the plaintext sidecar still serves checking
+  them. After conversion, an atom is checked against its root in the index,
+  so the per-file sidecar is not needed for the converted store.
+- Atoms and the index are immutable and appended to, which also suits plain
+  `rsync` between trusted hosts. That could be the first household
+  replication, before the bond protocol exists.
+
 ## Contracts and accounting
 
 A bond is a contract between two nodes: they agree to share backups or
@@ -588,12 +637,18 @@ until the lowest-level pieces are settled enough.
 
 Each slice is a thin vertical cut, in the priority order above:
 
-1. **Local challenge, one machine.** Encrypt a fragment, compute its
-   BLAKE3 root, serve a 1 KiB chunk with its proof to the root and a
-   signature, and verify it. Then delete part of the stored copy and
-   measure how many challenges it takes to notice. This is the same work as
-   the sample-first plan in [todo.md](todo.md), so it is shared with the
-   sparse-verification stream.
+0. **Atom store and index, local.** The primitive (prove and verify one
+   chunk against a root) comes from the sparse-verifier work in the `stor`
+   stream, which also gives practical experience with the BLAKE3 library.
+   On top of it: pack files into atoms, an index of extents, and a way to
+   put files in and take them out (see [Presenting the
+   store](#presenting-the-store-cli-and-fuse)). Then convert the existing
+   archive. Hard links are no longer possible, because a file is no longer a
+   standalone object.
+1. **Local challenge, one machine.** Encrypt an atom, compute its root,
+   serve a 1 KiB chunk with its proof and a signature, and verify it. Then
+   delete part of the stored copy and measure how many challenges it takes
+   to notice.
 2. **Household.** Two nodes with one owner: store, list, fetch, challenge
    and repair, with no contract negotiation.
 3. **Friends and family.** Add the two-party bond: propose, accept,

@@ -35,5 +35,22 @@ sparse-verification.md for full context):
 ## Reciprocal storage
 
 Design sketch, open questions and build-out plan are in
-[reciprocal-storage.md](reciprocal-storage.md). Its first slice (a local
-challenge on one machine) is the same work as the sample-first plan above.
+[reciprocal-storage.md](reciprocal-storage.md). Its slice 0 (atom store, index, and a way to put files in and take them
+out) builds on the verifier primitive from the stream above, but not on its
+full-catalog sidecar run.
+
+## Convert the archive to atoms
+
+The reciprocal design stores files as extents in 1 MiB atoms, so the
+archive can no longer be browsed through hard links. Needed:
+
+- An extent and atom schema alongside `relpaths` in the catalog.
+- A packer and converter: resumable, verifies every file against its
+  catalog hash by reading it back, and never alters the old store.
+- A CLI (`ls`, `find`, `stat`, `put`, `get`, `verify`, `export`) and then a
+  read-only FUSE mount, sharing one index code path. See "Presenting the
+  store" in reciprocal-storage.md.
+- Decide how the full-catalog sidecar run and the conversion share one read
+  of the 1.9 TB, so the archive is not read twice.
+- Decide whether atoms at rest on the owner's own hosts are encrypted or
+  plaintext.
