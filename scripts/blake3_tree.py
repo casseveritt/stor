@@ -6,8 +6,13 @@ needs those intermediate values, so this reimplements BLAKE3 from its
 public specification, with every chunk and parent node individually
 reachable.
 
-Correctness is validated against real files' already-known root hashes in
-validate_against_catalog() at the bottom, not just trusted by construction.
+This is a correctness reference, not a production implementation: it was
+validated against the installed `blake3` library and against real catalog
+files' own already-known b3sum hashes (see doc/stor/todo.md for what was
+checked), but it is pure Python and far slower than any real
+implementation -- do not use it for performance measurements. The __main__
+block below only re-checks the empty-input case as a quick smoke test;
+the fuller validation was run interactively, not saved as a function here.
 """
 import struct
 

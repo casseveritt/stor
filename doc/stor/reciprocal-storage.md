@@ -454,6 +454,29 @@ chance of detecting a node that lost 10% of a fragment. Detecting a 1%
 loss takes about 300, which at about 1.5 KB each is roughly 450 KB in
 total.
 
+**Checked (2026-12-15), closed-form and by Monte Carlo simulation** (2,000
+atoms, 20,000 trials per case, `scripts/challenge_detection_sim.py`):
+exactly these figures, both ways. 1% loss needs 299 challenges for 95%
+detection (closed-form 0.950, simulated 0.949 over 20,000 trials); 10%
+loss needs 29 (0.953 closed-form, 0.955 simulated); 50% loss needs only 5
+("and fewer," as this section already said; 0.969 closed-form, 0.966
+simulated).
+
+**Per-challenge host cost, measured (2026-12-15) on real SD-card-rooted
+machines** (`log` and `strk`, both booting from SD, plus `p`'s secondary
+SD card for comparison against its NVMe): cold read (page cache dropped)
+of a 1 MiB atom plus a native BLAKE3 hash of it, `scripts/challenge_cost_bench.py`.
+All three SD cards landed within noise of each other: ~12 ms cold read +
+~2.5 ms hash = ~14.3 ms, about 70 challenges/s. `p`'s NVMe was faster (~3 ms
+read, ~5.5 ms total, ~183/s) but the SD-card number is the one that
+matters here. At ~70 challenges/s even on the slowest storage tested,
+answering the full 300-challenge detection case for a 1% loss takes about
+4.3 seconds -- comfortably fast, so **1 MiB atoms are fine on real slow
+storage, not just in theory.** (This used the native `blake3` library for
+the hash; this repo's own `blake3_tree.py` is a correctness reference, far
+slower than any real implementation, and not representative of production
+cost -- see its own module docstring.)
+
 There is no separate proxy role. Any node may relay challenges and publish
 signed reports of what it saw, and a bond can require it. A bond can also
 require serving strangers, so that outside witnesses can check the node.

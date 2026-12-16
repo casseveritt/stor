@@ -110,15 +110,22 @@ existing store.
    Check that any *k* of *n* stored atoms rebuild the data for 1-of-2,
    1-of-3, 4-of-8 and 4-of-12, and measure encode and decode speed on 1 MiB
    atoms. Note that the first *k* atoms must be the data atoms unchanged.
-3. **Challenges on ciphertext atoms (ready).** Extend the verified
-   challenge-response to what the design needs: the verifier holds only the
-   root and size, the response carries the chunk and the path **all the
-   way to the root**, and the host signs the root, chunk index, a nonce and
-   the time (Ed25519). Measure the cost to the host of one challenge (read
-   the atom, hash it) on the slowest machines, including an SD card, since
-   that decides whether 1 MiB is a good atom size. Also simulate how many
-   random challenges detect a loss of 1%, 10% and 50% of an atom set, to check
-   the figures of about 300, 29 and fewer.
+3. **Challenges on ciphertext atoms -- done (2026-12-15).**
+   `scripts/reciprocal_challenge.py`: the verifier holds only the root and
+   size; the response carries the chunk and the path all the way to the
+   root (reusing `blake3_tree.py`'s chunk/path code as-is, with
+   `is_root=True` since a reciprocal atom is its own complete object); the
+   host signs (root, chunk index, nonce, time) with Ed25519. Self-test
+   covers the honest case plus tampered chunk, replay with a stale nonce,
+   and a response signed by the wrong key -- all correctly rejected.
+   Per-challenge host cost measured on real SD-card-rooted machines (`log`,
+   `strk`, both boot from SD; `p`'s secondary SD card for comparison): ~70
+   challenges/s even on the slowest storage tested
+   (`scripts/challenge_cost_bench.py`; numbers in reciprocal-storage.md).
+   Detection-probability figures (~300/29/5 for 1%/10%/50% loss) confirmed
+   both by closed form and by Monte Carlo simulation
+   (`scripts/challenge_detection_sim.py`). **1 MiB atoms hold up on real
+   slow storage, not just in theory.**
 4. **A packer for a small sample (needs the index format agreed).** Build
    the tables in [index-format.md](index-format.md), pack a sample directory
    of mixed sizes into 1 MiB atoms, write the extents, stripes and pieces,
