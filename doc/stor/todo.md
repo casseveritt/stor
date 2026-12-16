@@ -33,6 +33,13 @@ install blake3`) for the library used as the correctness oracle; the
 sparse-verification code itself has no dependency beyond the standard
 library.
 
+**Not running this over the full catalog.** The point was to prove the
+chunk/atom challenge-verify mechanism works, not to stand up a parallel
+sidecar for the whole archive -- that's superseded by the atom conversion
+below, which is where files actually become atoms. `blake3_tree.py` and
+`sparse_verify.py` are meant to be cribbed from for that work's own
+challenge/verify code, not run standalone at scale.
+
 Open design items carried over from the discussion (see
 sparse-verification.md for full context):
 - Finalize the sidecar storage schema (sqlite table keyed by `b3sum`,
