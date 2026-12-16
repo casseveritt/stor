@@ -105,11 +105,17 @@ existing store.
    (one 1 KiB read) is negligible on every cipher/machine pair. Full
    numbers and the recommendation (Pi 4 owners should not use the default)
    are in reciprocal-storage.md's cipher section.
-2. **Choose and measure an erasure code (ready).** Pick a systematic
-   Reed-Solomon implementation (over GF(256), or whatever fits the language).
-   Check that any *k* of *n* stored atoms rebuild the data for 1-of-2,
-   1-of-3, 4-of-8 and 4-of-12, and measure encode and decode speed on 1 MiB
-   atoms. Note that the first *k* atoms must be the data atoms unchanged.
+2. **Choose and measure an erasure code -- done (2026-12-15).**
+   `scripts/erasure_code.py`, built on `zfec` (systematic Reed-Solomon over
+   GF(256), the Tahoe-LAFS library) rather than a from-scratch
+   implementation. Systematic property confirmed (first *k* outputs ==
+   inputs). Reconstruction checked for 1-of-2, 1-of-3, 4-of-8 and 4-of-12
+   from several different sets of *k* survivors each, including
+   parity-only, all correct. 1 MiB atom encode/decode speed measured on
+   `p`, `r` (Pi 4) and `wtf` (x86_64) -- even the slowest case comfortably
+   exceeds the SD-card read speeds measured for challenges, so it is not
+   the bottleneck anywhere. Numbers in reciprocal-storage.md's "Stripe"
+   step.
 3. **Challenges on ciphertext atoms -- done (2026-12-15).**
    `scripts/reciprocal_challenge.py`: the verifier holds only the root and
    size; the response carries the chunk and the path all the way to the

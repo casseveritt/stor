@@ -140,6 +140,27 @@ follows from the measurements and from the filesystem model above.
 2. **Stripe.** Every *k* atoms form a stripe, and erasure coding turns a
    stripe into *n* atoms. With *k* = 1 this is plain copies. Each of the
    *n* atoms goes to a different node.
+
+   **Chosen and measured (2026-12-15): `zfec`**, the systematic
+   Reed-Solomon-over-GF(256) library behind Tahoe-LAFS, rather than a
+   from-scratch implementation -- it already is systematic (the first *k*
+   encoded outputs are the *k* input atoms unchanged, confirmed by test)
+   and is C-accelerated, so its speed is representative
+   (`scripts/erasure_code.py`). Checked for 1-of-2, 1-of-3, 4-of-8 and
+   4-of-12: reconstruction verified from several different sets of *k*
+   survivors each, including parity-atoms-only (not just "the first *k*"),
+   all correct. 1 MiB atom speed on three real machines:
+
+   | Config | `p` (Pi 5) enc/dec | `r` (Pi 4) enc/dec | `wtf` (x86_64) enc/dec |
+   |--------|-------------------:|--------------------:|------------------------:|
+   | 1-of-2 | 1515 / 1370 MB/s | 524 / 680 MB/s | 1261 / 2007 MB/s |
+   | 1-of-3 | 752 / 1802 MB/s | 219 / 645 MB/s | 651 / 1584 MB/s |
+   | 4-of-8 | 449 / 404 MB/s | 167 / 188 MB/s | 467 / 565 MB/s |
+   | 4-of-12 | 228 / 406 MB/s | 84 / 199 MB/s | 227 / 524 MB/s |
+
+   Even the slowest case (Pi 4, 4-of-12 encode, 84 MB/s) is well above the
+   ~12-70 MB/s SD-card read speeds measured for challenges, so erasure
+   coding itself will not be the bottleneck on any machine tested.
 3. **Encrypt.** **One format everywhere (agreed 2026-12-15): atoms are
    always encrypted, on the owner's own hosts as well as on partners'.**
    Every stored copy is encrypted under its own key, so no two stored atoms

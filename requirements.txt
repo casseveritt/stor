@@ -8,3 +8,5 @@ httpx>=0.27
 pillow>=11.0
 python-multipart>=0.0.12
 mcp>=1.0.0
+blake3>=1.0
+zfec>=1.5
