@@ -53,7 +53,8 @@ archive can no longer be browsed through hard links. Needed:
 - Decide how the full-catalog sidecar run and the conversion share one read
   of the 1.9 TB, so the archive is not read twice.
 - Decided: atoms are always encrypted, one format everywhere, and every
-  stored copy uses its own key, so replicas are fresh ciphertext. Still to
-  settle: the cipher, and the key-derivation scheme (see reciprocal-storage.md).
+  stored copy uses its own key, so replicas are fresh ciphertext. The key
+  scheme (master secret plus a per-copy salt) is agreed; the cipher is still
+  to settle. See reciprocal-storage.md.
 - Replicating to another household device is a re-encrypt step run on the
   owner's machine, not an rsync of atoms.

@@ -161,7 +161,7 @@ What this changes compared with the earlier sketch:
 - **Accounting is in atoms.** The space a bond reserves is a number of
   atoms, which is how a filesystem counts blocks.
 
-**Keys (proposal).** Each stored copy gets a random 16-byte salt, kept in
+**Keys (agreed in principle 2026-12-15; the cipher is open).** Each stored copy gets a random 16-byte salt, kept in
 the index. Its key is derived from the owner's master secret and that salt,
 so the index holds a salt instead of a 32-byte key. Each key encrypts
 exactly one atom, so a fixed nonce is safe. If the root of the ciphertext
@@ -449,7 +449,7 @@ sketch are defaults, not constants.
 | Challenge unit           | 1 KiB BLAKE3 chunk (fixed by BLAKE3) | n/a                    |
 | Atom size                | 1 MiB, shared with sparse-verification | Per-blob sidecar; not on the wire |
 | Fragment size, *k*, *n*  | Set per file                     | Manifest                   |
-| Encryption               | One key per stored copy, used once; cipher undecided **(proposal; see below)** | Index |
+| Encryption               | One key per stored copy, used once, derived from a master secret and a per-copy salt; cipher still open | Index |
 | Key and signature type   | Ed25519                          | Public key and each signature |
 | Message format           | Version 1                        | Every message              |
 
@@ -648,7 +648,8 @@ the manifest and recovery.
   read?
 
 Still **proposals, not yet confirmed**: the challenge and witness design,
-local trust, the list of operations, and the choice of cipher.
+local trust, the list of operations, and the choice of cipher. (The key
+scheme is agreed.)
 
 ## Build-out plan
 
