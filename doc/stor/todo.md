@@ -15,6 +15,24 @@ sample round-trips correctly (atom CVs computed, stored, and a tier-2
 challenge/response verified against them) does it make sense to generate
 this metadata for everything.
 
+**Sample validation: done (2026-12-15).** `scripts/blake3_tree.py` is a
+from-spec pure-Python BLAKE3 (no library here exposes intermediate
+chaining values), validated against the installed `blake3` library and
+against real catalog files' own recorded hashes -- including the edge case
+that actually had a bug (a chunk with more than one 64-byte block, where
+the `ROOT` flag was wrongly applied to every block instead of only the
+last). `scripts/sparse_verify.py` builds the sidecar (sqlite,
+`atoms(b3sum, atom_index, atom_cv, n_chunks, is_root)`) and implements
+challenge/verify. Tested end to end against real files from the Seagate
+catalog, both the multi-atom and single-atom (the common, `is_root=True`)
+case: random real challenges on intact files pass; on a corrupted *copy*
+(the real backup data was never touched), the specific tampered chunk
+fails verification while an untouched chunk elsewhere in the same file
+still passes. Needs a venv (`python3 -m venv .venv && .venv/bin/pip
+install blake3`) for the library used as the correctness oracle; the
+sparse-verification code itself has no dependency beyond the standard
+library.
+
 Open design items carried over from the discussion (see
 sparse-verification.md for full context):
 - Finalize the sidecar storage schema (sqlite table keyed by `b3sum`,
