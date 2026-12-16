@@ -425,10 +425,19 @@ keys, written down with the secret, let you resolve their addresses
 through any node you can reach. The grace period must be long enough to get
 a replacement machine running.
 
-**Repair needs the owner.** After a loss, the owner rebuilds the fragment
-from any *k* others and encrypts it with a new key. Redundancy stays
-reduced until the owner comes online. Whether a trusted friend could
-repair without reading the data is an [open question](#open-questions).
+**Repair is not a protocol feature.** The storage layer has no repair
+operation. A loss shows up as failed challenges, and a repair is an
+ordinary store of a new atom, built by whoever holds the master secret from
+*k* surviving atoms, encrypted under a fresh key. Everything about it is
+policy in the layer above, and can change without touching the protocol:
+when to repair (at once, or when a stripe falls to a threshold), in what
+order (least redundancy first), at what rate, which node does it, and how
+the owner is told. Reading *k* atoms to rebuild one is *k* times the traffic
+of the loss, which argues for a small *k* by default. A third party cannot
+rebuild an atom without the keys, and giving them the keys would let them
+read the data, so repair stays with the nodes the owner has given the
+secret to. The layer below only has to provide what it already does: cheap
+parallel fetches, store and delete within reserved space, and challenges.
 
 **Keys on disk.** Keys and the manifest on your own disk are protected by
 a passphrase run through Argon2id to derive separate keys. The identity
@@ -611,18 +620,18 @@ encoding, encryption and manifest.
 
 ## Open questions
 
-Roughly in the order to take them. Repair comes first because it shapes
-the manifest and recovery.
+Roughly in the order to take them. Repair is deliberately not on this
+list: it is policy in the layer above the protocol (see [Trust, recovery
+and repair](#trust-recovery-and-repair)).
 
-- [ ] **Repair:** what happens to lost fragments while the owner is away?
-  Could a trusted friend repair without being able to read the data?
 - [ ] **Manifest:** its format, versioning, and how often partners get a
   new copy. (It needs only roots and sizes; the upper-tree cache is derived
   and need not be stored.)
 - [ ] **Recovery:** a secret written down, or a passphrase with escrow held
   by partners?
-- [ ] **Maintenance:** how often to challenge, when a fragment counts as
-  lost, and how the owner is told.
+- [ ] **Maintenance (policy above the protocol):** how often to challenge,
+  when an atom counts as lost, when and how fast to repair, and how the
+  owner is told.
 - [ ] **Breaking a bond:** what counts as a breach, and what if a partner
   runs short of the reserved space?
 - [ ] **Limits:** bandwidth, and what to serve to strangers.
