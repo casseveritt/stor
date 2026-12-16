@@ -75,8 +75,8 @@ archive can no longer be browsed through hard links. Needed:
 - A CLI (`ls`, `find`, `stat`, `put`, `get`, `verify`, `export`) and then a
   read-only FUSE mount, sharing one index code path. See "Presenting the
   store" in reciprocal-storage.md.
-- Decide how the full-catalog sidecar run and the conversion share one read
-  of the 1.9 TB, so the archive is not read twice.
+- Resolved: there is no standalone full-catalog sidecar run, so the archive
+  is read once, by the conversion, which is where files become atoms.
 - Decided: atoms are always encrypted, one format everywhere, and every
   stored copy uses its own key, so replicas are fresh ciphertext. The key
   scheme (master secret plus a per-copy salt) is agreed. The default cipher
@@ -87,3 +87,52 @@ archive can no longer be browsed through hard links. Needed:
   owner's machine, not an rsync of atoms.
 - Agree or revise the draft index format in [index-format.md](index-format.md)
   before writing the packer and converter against it.
+
+## Work queued for the stor session
+
+Scoped from the reciprocal-storage design, in the order I would take it.
+Each is small and has a result that can be checked. Findings that change the
+design should be written back into [index-format.md](index-format.md) and
+[reciprocal-storage.md](reciprocal-storage.md). Nothing here touches the
+existing store.
+
+1. **Benchmark the ciphers (ready).** On 1 MiB atoms, measure AES-256-CTR,
+   ChaCha20 and BLAKE3 keyed output (cipher ids 1, 2 and 3), including
+   encrypting a whole atom and decrypting one 1 KiB range at an offset.
+   Run it on each machine class: a Pi 4, a Pi 5, an x86 desktop, and the
+   hosts that will hold atoms. Report MB/s. This decides whether any owner
+   should not use the default.
+2. **Choose and measure an erasure code (ready).** Pick a systematic
+   Reed-Solomon implementation (over GF(256), or whatever fits the language).
+   Check that any *k* of *n* stored atoms rebuild the data for 1-of-2,
+   1-of-3, 4-of-8 and 4-of-12, and measure encode and decode speed on 1 MiB
+   atoms. Note that the first *k* atoms must be the data atoms unchanged.
+3. **Challenges on ciphertext atoms (ready).** Extend the verified
+   challenge-response to what the design needs: the verifier holds only the
+   root and size, the response carries the chunk and the path **all the
+   way to the root**, and the host signs the root, chunk index, a nonce and
+   the time (Ed25519). Measure the cost to the host of one challenge (read
+   the atom, hash it) on the slowest machines, including an SD card, since
+   that decides whether 1 MiB is a good atom size. Also simulate how many
+   random challenges detect a loss of 1%, 10% and 50% of an atom set, to check
+   the figures of about 300, 29 and fewer.
+4. **A packer for a small sample (needs the index format agreed).** Build
+   the tables in [index-format.md](index-format.md), pack a sample directory
+   of mixed sizes into 1 MiB atoms, write the extents, stripes and pieces,
+   derive each key from a master secret and a random salt with BLAKE3's key
+   derivation, and encrypt with cipher 1. Rules to enforce: encrypt only
+   sealed atoms, never reuse a salt, and read every file back and compare
+   with its catalog hash. Keep it resumable and keep the old store untouched.
+   Report how well small files pack and how many atoms a directory spans
+   when files are packed in directory order.
+5. **CLI on the sample.** `ls`, `find`, `stat`, `put`, `get`, `verify` and
+   `export` over the packed sample, sharing one index code path. Then a
+   read-only FUSE mount that reads a range by fetching one atom.
+6. **Convert the archive.** Only after the sample passes. One read of the
+   1.9 TB, resumable, with the old store kept until the new one has been
+   verified file by file.
+
+Questions the work should answer for the design: whether 1 MiB is the right
+atom size on the slowest nodes, whether the index stays near the estimated
+size (several hundred MB), and whether anything in the draft format is
+awkward to write against.
