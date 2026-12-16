@@ -132,7 +132,16 @@ existing store.
    both by closed form and by Monte Carlo simulation
    (`scripts/challenge_detection_sim.py`). **1 MiB atoms hold up on real
    slow storage, not just in theory.**
-4. **A packer for a small sample (needs the index format agreed).** Build
+4. **Compare atom store layouts (ready).** Measure file-per-atom
+   (`files/<hh>/<hash>`) against fixed 1 GiB segment files with a SQLite
+   root-to-slot map, as described under "Local atom storage" in
+   [reciprocal-storage.md](reciprocal-storage.md). For about a million 1 MiB
+   atoms (or the largest that fits), on an SD card, a hard disk and NVMe:
+   random 1 MiB reads, sequential writes, listing every atom, `rsync` of a
+   large batch, and rebuilding the map by scanning. Also check segment size
+   (256 MiB against 1 GiB) and that a FAT32 volume works at 1 GiB segments.
+   Report which wins where and whether the recommendation holds.
+5. **A packer for a small sample (needs the index format agreed).** Build
    the tables in [index-format.md](index-format.md), pack a sample directory
    of mixed sizes into 1 MiB atoms, write the extents, stripes and pieces,
    derive each key from a master secret and a random salt with BLAKE3's key
@@ -141,10 +150,10 @@ existing store.
    with its catalog hash. Keep it resumable and keep the old store untouched.
    Report how well small files pack and how many atoms a directory spans
    when files are packed in directory order.
-5. **CLI on the sample.** `ls`, `find`, `stat`, `put`, `get`, `verify` and
+6. **CLI on the sample.** `ls`, `find`, `stat`, `put`, `get`, `verify` and
    `export` over the packed sample, sharing one index code path. Then a
    read-only FUSE mount that reads a range by fetching one atom.
-6. **Convert the archive.** Only after the sample passes. One read of the
+7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.
 

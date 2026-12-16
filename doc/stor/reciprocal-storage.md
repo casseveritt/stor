@@ -220,6 +220,9 @@ cost for one 1 KiB read was single-digit to low-tens of microseconds for
 every cipher on every machine -- negligible next to any real network round
 trip, so cipher choice does not affect the per-challenge cost at this atom
 size. Concretely: **Pi 4 owners should not use the AES-256-CTR default.**
+BLAKE3 keyed output was the slowest option on every machine through its
+Python binding (73 to 286 MB/s), so it is not a recommended choice here, and
+my earlier expectation that it would beat ChaCha20 did not hold.
 
 **Seal before encrypting.** A key must never encrypt two different
 plaintexts, or the keystream is exposed. If a partly filled atom were
@@ -313,6 +316,35 @@ catalog as it is. Notes:
 - The owner pays the cipher cost once per copy: three copies of 1.9 TB is
   about 5.9 TB to encrypt. The conversion is limited by reading the disk,
   not by the cipher, on any modern machine.
+
+### Local atom storage
+
+How a node keeps atoms on disk is a local choice and never appears on the
+wire, since atoms are addressed by root. The recommendation is a layout that
+uses the fact that every atom is exactly 1 MiB:
+
+- **Segment files of fixed size** (default 1 GiB, 1,024 slots), each slot
+  holding one atom. An atom's position is its segment and `slot × 1 MiB`, so
+  a read is one seek and one sequential 1 MiB read, with no directory lookup
+  or per-file open.
+- **A map from root to segment and slot,** kept in a small SQLite file. It is
+  a cache, not something to protect: each atom is named by its own root, so
+  a lost map is rebuilt by scanning the segments and hashing every slot.
+  A segment may also begin with a table of its slot roots (about 32 KB), so
+  the map can be rebuilt without hashing. Write order is data, flush, then
+  the table entry.
+- **No fragmentation.** A freed slot fits any atom, so deleting atoms (the
+  cleaner, or the end of a bond) puts slots on a free list, and optional hole
+  punching returns the space on filesystems that support it. An empty segment
+  can be deleted outright.
+- **Why segments and not one huge file.** FAT32, common on SD cards in small
+  nodes, caps a file at 4 GiB. Segments can be copied or `rsync`ed one at a
+  time, the store grows by adding one, and damage stays inside one segment.
+- **A file per atom** (as `files/<hh>/<hash>` today) remains fine for small
+  or simple stores. It becomes costly at millions of atoms: many files to
+  create, list and sync.
+
+Which layout is faster on real hardware is a task in [todo.md](todo.md).
 
 ## Contracts and accounting
 
