@@ -136,8 +136,12 @@ follows from the measurements and from the filesystem model above.
 2. **Stripe.** Every *k* atoms form a stripe, and erasure coding turns a
    stripe into *n* atoms. With *k* = 1 this is plain copies. Each of the
    *n* atoms goes to a different node.
-3. **Encrypt.** Each coded atom is encrypted separately, with its own key.
-   The ciphertext is exactly one atom, and its name is its BLAKE3 root.
+3. **Encrypt.** **One format everywhere (agreed 2026-12-15): atoms are
+   always encrypted, on the owner's own hosts as well as on partners'.**
+   Every stored copy is encrypted under its own key, so no two stored atoms
+   are ever the same bytes, even when they hold the same plaintext. A
+   replica is a fresh ciphertext, never a copy of another. The ciphertext
+   is exactly one atom, and its name is its BLAKE3 root.
 4. **Index.** The index records, per stripe, the *n* roots, and where each
    file's extents lie in the data atoms. The index is packed and stored the
    same way, so it is backed up like everything else. The only thing the
@@ -157,9 +161,17 @@ What this changes compared with the earlier sketch:
 - **Accounting is in atoms.** The space a bond reserves is a number of
   atoms, which is how a filesystem counts blocks.
 
-Open points: whether keys are stored per atom or derived from a master
-secret and the atom's stripe position (smaller index, but nonces need
-care); how large the index gets (305,000 files at roughly 44 bytes per
+**Keys (proposal).** Each stored copy gets a random 16-byte salt, kept in
+the index. Its key is derived from the owner's master secret and that salt,
+so the index holds a salt instead of a 32-byte key. Each key encrypts
+exactly one atom, so a fixed nonce is safe. If the root of the ciphertext
+is held in the index (which is itself encrypted), the root authenticates
+the atom, so a plain stream cipher with no authentication tag can be used.
+That keeps every stored object exactly 1 MiB, with no tag overhead. A
+storage-only node never holds a key. Only a machine that reads or writes
+file data needs the master secret.
+
+Open points: the cipher (see the encryption note); how large the index gets (305,000 files at roughly 44 bytes per
 extent is only about 13 MB, and about 3.7 million atom roots at two-fold
 redundancy is about 120 MB); how stripes and the cleaner interact with
 bonds that end; and whether the chunk-level code from sparse-verification
@@ -216,9 +228,16 @@ catalog as it is. Notes:
   `cami`, the Seagate drive), the plaintext sidecar still serves checking
   them. After conversion, an atom is checked against its root in the index,
   so the per-file sidecar is not needed for the converted store.
-- Atoms and the index are immutable and appended to, which also suits plain
-  `rsync` between trusted hosts. That could be the first household
-  replication, before the bond protocol exists.
+- Atoms are always encrypted, so conversion encrypts each atom under a
+  fresh key. Replicating to another household device means the owner's
+  machine producing a **new ciphertext** for that copy, so plain `rsync`
+  of atoms is not how copies are made. `rsync` still moves a given copy
+  (for example to a replacement drive). This makes the first household
+  replication a small program of its own, not a script, but it is the same
+  step later used for hosting with partners.
+- The owner pays the cipher cost once per copy: three copies of 1.9 TB is
+  about 5.9 TB to encrypt. The conversion is limited by reading the disk,
+  not by the cipher, on any modern machine.
 
 ## Contracts and accounting
 
@@ -430,7 +449,7 @@ sketch are defaults, not constants.
 | Challenge unit           | 1 KiB BLAKE3 chunk (fixed by BLAKE3) | n/a                    |
 | Atom size                | 1 MiB, shared with sparse-verification | Per-blob sidecar; not on the wire |
 | Fragment size, *k*, *n*  | Set per file                     | Manifest                   |
-| Encryption               | AES-256-GCM **(proposal; see below)** | Manifest |
+| Encryption               | One key per stored copy, used once; cipher undecided **(proposal; see below)** | Index |
 | Key and signature type   | Ed25519                          | Public key and each signature |
 | Message format           | Version 1                        | Every message              |
 
@@ -449,8 +468,11 @@ data still uses it.
 
 **Encryption note.** The owner encrypts, so storing nodes do not pay the
 cipher cost for the data itself. But the owner's machine and any gateway
-do, and a Raspberry Pi 4 has no AES hardware, so ChaCha20-Poly1305 may be
-the better default. Undecided.
+do, once per copy, and a Raspberry Pi 4 has no AES hardware, so ChaCha20 may
+be the better default than AES. Because each key is used once and the root
+in the index authenticates the ciphertext, no authentication tag is needed
+(see Keys under [Atoms, stripes and the index](#atoms-stripes-and-the-index)).
+Undecided.
 
 ## Reconciling with the existing store and sparse verification
 
@@ -463,7 +485,7 @@ Where the two disagree, this is the resolution proposed here.
 |-------|------------------------|-------------------|------------|
 | Atom size | 1 MiB proposed; per-blob or global left open | Was left as a purely local setting | **1 MiB everywhere for now**, recorded per blob in the sidecar so it can change. Not on the wire. Still to vet (below). |
 | Blobs with no catalog row | `orphans.py` moves any blob in `files/` with no `relpaths` row into `unreferenced/` | Fragments held for partners have no owner relpath | Hosted fragments must not sit in the owner's `files/`. Keep them in a **separate store root of the same shape**, with one catalog row per fragment (for example relpath `<partner key>/<fragment root>`). Existing tools then work on it unchanged, and the row gives the per-partner List and reserved-space count. |
-| Whole-store replication | `rsync_bkup.py` pulls an entire store (minus `local/`) | Hosted fragments belong to partners | The hosted store is a separate root, so the owner's rsync never touches it. Between trusted hosts, rsync stays valid for the owner's own store (the household step). The bond protocol is for hosted fragments. |
+| Whole-store replication | `rsync_bkup.py` pulls an entire store (minus `local/`) | Hosted fragments belong to partners | The hosted store is a separate root, so the owner's rsync never touches it. Atoms are always encrypted per copy, so rsync moves a copy but does not make replicas. The bond protocol is for hosted fragments. |
 | What a hash names | A blob is named by the BLAKE3 of its **plaintext** | A fragment is named by the root of its **ciphertext** | Same layout and same `b3sum` rule, so the store holds fragments unchanged. The two namespaces never mix: the catalog maps relpath to plaintext hash; the manifest maps a plaintext hash to its fragments' roots, sizes and keys. |
 | Duplicate content | One blob per distinct content, shared by many relpaths | Each fragment has its own random key | Dedup stays in the owner's plaintext store. The manifest is keyed by plaintext hash, so one stored object is backed up once however many relpaths use it. There is no dedup across owners, by design. |
 | Hashing tool | `b3sum` command line, which gives only the root | Needs chunk and subtree hashes | A BLAKE3 library with tree access is needed (the `bao` project, or the BLAKE3 library's low-level interface; to check which fits). The CLI stays fine for root-only checks. |
