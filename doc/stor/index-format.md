@@ -79,6 +79,7 @@ create table pieces (
   pos     INTEGER NOT NULL,        -- 0 to n - 1; below k is a data atom
   root    BLOB    NOT NULL,        -- BLAKE3 root of the ciphertext, 32 bytes
   salt    BLOB    NOT NULL,        -- 16 bytes; key = KDF(master secret, salt)
+  cipher  INTEGER NOT NULL DEFAULT 1,  -- 1 AES-256-CTR, 2 ChaCha20, 3 BLAKE3 keyed output
   holder  BLOB,                    -- partner's public key, or a local store id
   site    TEXT,                    -- the holder's failure-domain label
   state   INTEGER NOT NULL,        -- 0 pending, 1 ok, 2 lost
@@ -135,6 +136,21 @@ them. Mobile devices such as phones and laptops are clients, not holders.
 They may cache atoms, but a cache is not a piece of any stripe and has no
 row in `pieces`. The label is the owner's judgment, and the protocol never
 verifies it.
+
+## Encryption rules
+
+- Every key encrypts one atom only. The key is derived from the master
+  secret and the piece's random salt, and the nonce is fixed.
+- **An atom is encrypted only once it is sealed**, meaning full or final.
+  Any later change to its contents, and every repair, takes a fresh salt.
+  Otherwise a partly filled atom whose padding was encrypted would expose
+  the keystream and with it everything written afterwards.
+- The cipher is recorded per piece (`cipher`), so owners can choose and
+  migrate. A recovering machine must implement every id in the index. The
+  default, 1 (AES-256-CTR), must always be supported.
+- There is no authentication tag. Each atom's root in `pieces` authenticates
+  it, and every read checks the ciphertext, or the requested range with its
+  proof, against that root before decrypting.
 
 ## Versioning
 

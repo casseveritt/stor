@@ -165,13 +165,32 @@ What this changes compared with the earlier sketch:
 - **Accounting is in atoms.** The space a bond reserves is a number of
   atoms, which is how a filesystem counts blocks.
 
-**Keys (agreed in principle 2026-12-15; the cipher is open).** Each stored copy gets a random 16-byte salt, kept in
+**Keys (agreed in principle 2026-12-15).** Each stored copy gets a random 16-byte salt, kept in
 the index. Its key is derived from the owner's master secret and that salt,
 so the index holds a salt instead of a 32-byte key. Each key encrypts
 exactly one atom, so a fixed nonce is safe. If the root of the ciphertext
 is held in the index (which is itself encrypted), the root authenticates
 the atom, so a plain stream cipher with no authentication tag can be used.
-That keeps every stored object exactly 1 MiB, with no tag overhead. A
+That keeps every stored object exactly 1 MiB, with no tag overhead. The
+default is **AES-256-CTR**, which also allows seeking, so a read of part of
+an atom can fetch just that range and its proof, verify it against the root
+and decrypt only that range. The cipher is chosen **per owner node** and
+recorded as a small cipher id on every piece, so owners with no AES hardware
+may use another (ChaCha20 or BLAKE3 in keyed output mode are the candidates)
+and the choice can change later without a flag day. The owner is the only
+reader of its own atoms, so this has no effect on partners or on
+interoperability between owners.
+
+**Seal before encrypting.** A key must never encrypt two different
+plaintexts, or the keystream is exposed. If a partly filled atom were
+encrypted with zero padding and completed later under the same salt, the
+padding's ciphertext would be the raw keystream and would decrypt everything
+written afterwards. So an atom is encrypted only once it is sealed (full or
+final), and any later change, and every repair, takes a fresh salt.
+
+**Recovery needs the cipher.** After a total loss, the new machine must
+implement every cipher id present in the index. The default must therefore
+always be supported, and the list of ids kept short. A
 storage-only node never holds a key. Only a machine that reads or writes
 file data needs the master secret.
 
@@ -187,7 +206,7 @@ have read, but a cache is not a piece of any stripe and does not count
 toward placement. Data made on a mobile device is pushed to a fixed node.
 See [index-format.md](index-format.md).
 
-Open points: the cipher (see the encryption note); how large the index gets (305,000 files at roughly 44 bytes per
+Open points: how large the index gets (305,000 files at roughly 44 bytes per
 extent is only about 13 MB, and about 3.7 million atom roots at two-fold
 redundancy is about 120 MB); how stripes and the cleaner interact with
 bonds that end; and whether the chunk-level code from sparse-verification
@@ -490,7 +509,7 @@ sketch are defaults, not constants.
 | Challenge unit           | 1 KiB BLAKE3 chunk (fixed by BLAKE3) | n/a                    |
 | Atom size                | 1 MiB, shared with sparse-verification | Per-blob sidecar; not on the wire |
 | Fragment size, *k*, *n*  | Set per file                     | Manifest                   |
-| Encryption               | One key per stored copy, used once, derived from a master secret and a per-copy salt; cipher still open | Index |
+| Encryption               | One key per stored copy, used once, derived from a master secret and a per-copy salt; cipher AES-256-CTR by default, chosen per owner node | Each piece, as a cipher id |
 | Key and signature type   | Ed25519                          | Public key and each signature |
 | Message format           | Version 1                        | Every message              |
 
@@ -509,11 +528,13 @@ data still uses it.
 
 **Encryption note.** The owner encrypts, so storing nodes do not pay the
 cipher cost for the data itself. But the owner's machine and any gateway
-do, once per copy, and a Raspberry Pi 4 has no AES hardware, so ChaCha20 may
-be the better default than AES. Because each key is used once and the root
-in the index authenticates the ciphertext, no authentication tag is needed
-(see Keys under [Atoms, stripes and the index](#atoms-stripes-and-the-index)).
-Undecided.
+do, once per copy. The default is AES-256-CTR, which is fast wherever there
+is AES hardware. A Raspberry Pi 4 has none, so an owner on one may choose
+ChaCha20 or BLAKE3 keyed output instead, as a per-node choice. Because each
+key is used once and the root in the index authenticates the ciphertext, no
+authentication tag is needed (see Keys under [Atoms, stripes and the
+index](#atoms-stripes-and-the-index)). The speeds of the options still need
+measuring on the real machines.
 
 ## Reconciling with the existing store and sparse verification
 

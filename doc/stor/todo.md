@@ -79,8 +79,10 @@ archive can no longer be browsed through hard links. Needed:
   of the 1.9 TB, so the archive is not read twice.
 - Decided: atoms are always encrypted, one format everywhere, and every
   stored copy uses its own key, so replicas are fresh ciphertext. The key
-  scheme (master secret plus a per-copy salt) is agreed; the cipher is still
-  to settle. See reciprocal-storage.md.
+  scheme (master secret plus a per-copy salt) is agreed. The default cipher
+  is AES-256-CTR, chosen per owner node and recorded per piece; encrypt only
+  sealed atoms. Still to do: measure the options on a Pi 4 and the other real
+  machines. See reciprocal-storage.md and index-format.md.
 - Replicating to another household device is a re-encrypt step run on the
   owner's machine, not an rsync of atoms.
 - Agree or revise the draft index format in [index-format.md](index-format.md)
