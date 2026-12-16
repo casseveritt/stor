@@ -1,4 +1,4 @@
-# Index Format: Files, Atoms and Copies (Draft)
+# Index Format: Files, Atoms and Pieces (Draft)
 
 *Status: draft, proposed 2026-12-15 and not yet agreed. This is the simple
 first format for the layer **above** the storage protocol described in
@@ -15,7 +15,7 @@ self-contained and builds on the existing catalog in
 The index answers four questions:
 
 1. Which bytes make up this file? (a path, then a list of extents)
-2. Where is each atom stored, and under which key? (copies)
+2. Where is each atom stored, and under which key? (pieces)
 3. Is each stored atom still good? (state and last check)
 4. What must be found again after losing everything? (the superblock)
 
@@ -29,9 +29,12 @@ added next to `relpaths`, which is unchanged.
   and so on. Files are laid out over logical atoms.
 - **Stripe.** *k* consecutive logical atoms, coded into *n* stored atoms.
   Stripe *s* covers logical atoms *s*·*k* to *s*·*k* + *k* − 1. With
-  *k* = 1 a stripe is a logical atom and its copies are plain copies.
-- **Copy.** One stored atom of a stripe: its position, ciphertext root, key
-  salt and holder. Each copy is a distinct ciphertext under its own key.
+  *k* = 1 a stripe is a logical atom and its pieces are plain copies.
+- **Piece.** One stored atom of a stripe: its position, ciphertext root, key
+  salt, holder and site. Each piece is a distinct ciphertext under its own
+  key. Only when *k* = 1 is a piece a copy of another.
+- **Site.** A label for a failure domain, assigned by the owner to each
+  holder. Holders with the same site are assumed to be lost together.
 
 The code is **systematic**: positions 0 to *k* − 1 of a stripe are the data
 atoms themselves (encrypted), and positions *k* to *n* − 1 are the coded
@@ -71,12 +74,13 @@ create table stripes (
   n      INTEGER NOT NULL
 );
 
-create table copies (
+create table pieces (
   stripe  INTEGER NOT NULL,
   pos     INTEGER NOT NULL,        -- 0 to n - 1; below k is a data atom
   root    BLOB    NOT NULL,        -- BLAKE3 root of the ciphertext, 32 bytes
   salt    BLOB    NOT NULL,        -- 16 bytes; key = KDF(master secret, salt)
   holder  BLOB,                    -- partner's public key, or a local store id
+  site    TEXT,                    -- the holder's failure-domain label
   state   INTEGER NOT NULL,        -- 0 pending, 1 ok, 2 lost
   checked INTEGER,                 -- time of the last good challenge, or null
   PRIMARY KEY (stripe, pos)
@@ -97,10 +101,10 @@ business. The format does not constrain them.
 2. Read its `extents` in `seq` order.
 3. For each extent, take the logical atoms it covers. Each is data position
    `atom mod k` of stripe `atom div k`.
-4. Fetch that copy from its `holder`, check the ciphertext against `root`,
+4. Fetch that piece from its `holder`, check the ciphertext against `root`,
    derive the key from the master secret and `salt`, decrypt, and cut out
    the requested bytes.
-5. If a data copy is lost or unreachable, fetch *k* other copies of the
+5. If a data piece is lost or unreachable, fetch *k* other pieces of the
    stripe, decode, and continue.
 
 A read at a byte offset in a file maps to one extent and one atom, which
@@ -115,8 +119,24 @@ any more are reclaimed by a cleaner, which is a policy of the layer above,
 not part of this format. The format records what is stored. It does not say
 when to repair or reclaim.
 
-A repair is a new `copies` row (or an updated one) with a new `root`, `salt`
+A repair is a new `pieces` row (or an updated one) with a new `root`, `salt`
 and `holder`, and the old row marked lost.
+
+## Placement
+
+The format records where each piece is and its site. The rule that uses it
+is policy above the format, but it is simple enough to state here: **for
+each site, the pieces of a stripe held there must not exceed *n* − *k***,
+so losing any one site leaves at least *k* pieces. Your own storage is a
+site like any other. Several devices in one house share one label.
+
+A mobile holder such as a laptop is **its own site** by default. That
+treats it as independent of home, which overstates the guarantee if it is
+at home during a fire. An owner who wants the conservative count gives it
+the same label as home instead. No other rule is needed, because the label
+is the owner's judgment, and the protocol never verifies it. A sensible
+default is that mobile devices cache atoms but hold at most one piece per
+stripe, or none.
 
 ## Versioning
 
@@ -137,7 +157,7 @@ the file they describe, so they are kept in a small separate record, the
 | format version | of the superblock |
 | generation | increases with each backed-up index |
 | *k*, *n* | for the index file's stripes |
-| copies | for each stripe, each copy's position, root, salt and holder |
+| pieces | for each stripe, each piece's position, root, salt and holder |
 | index size | in bytes, so the end of the last atom is known |
 
 The superblock is a few hundred bytes to a few KB. It is the only thing that
@@ -151,7 +171,7 @@ million logical atoms):
 
 - `extents`: most files are one contiguous run, so about 305,000 rows, on the
   order of 12 MB.
-- `copies`: about 3.7 million rows at two-fold redundancy, each roughly 70
+- `pieces`: about 3.7 million rows at two-fold redundancy, each roughly 70
   bytes (32-byte root, 16-byte salt, holder, state, time), so on the order
   of 250 MB before database overhead.
 - `files` and `relpaths`: as today, tens of MB.
@@ -173,7 +193,7 @@ fine, since those are storage-only nodes and never hold the index.
 
 - Whether `holder` should name the partner's public key, a local store, or
   both with a separate address cache.
-- Whether `copies` needs a `bond` reference for accounting, or whether the
+- Whether `pieces` needs a `bond` reference for accounting, or whether the
   layer above derives that from `holder`.
 - Whether extents should be keyed by logical byte offset instead of
   `(atom, offset)`. The two are equivalent. Byte offsets are simpler to

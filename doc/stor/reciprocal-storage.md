@@ -28,15 +28,19 @@ agree. You choose the redundancy of each file.
 - **Not covered yet.** How a client finds which node holds a hash (see
   [Open questions](#open-questions)).
 
-Each file is stored as *n* fragments, any *k* of which rebuild it. You
-host size × *n* / *k* bytes in return when a bond is equal. Plain copies
-are the case *k* = 1.
+Each stripe of *k* data atoms is stored as *n* atoms, any *k* of which
+rebuild it. Your own storage usually holds the *k* data atoms, and partners
+hold the other *n* − *k*. In return you host what your partners hold for
+you, when a bond is equal: size × (*n* − *k*) / *k*. Plain copies are the
+case *k* = 1.
 
-| Your file | Scheme   | You host | Guaranteed to survive |
-|-----------|----------|----------|-----------------------|
-| 10 GB     | 3 copies | 30 GB    | 2 lost fragments      |
-| 100 GB    | 2 copies | 200 GB   | 1 lost fragment       |
-| 100 GB    | 4-of-8   | 200 GB   | 4 lost fragments      |
+| Your file | Scheme                         | Partners hold (you host) | Survives                                  |
+|-----------|--------------------------------|--------------------------|-------------------------------------------|
+| 10 GB     | 3 copies (1 local, 2 remote)   | 20 GB                    | your site, plus 1 partner                 |
+| 100 GB    | 2 copies (1 local, 1 remote)   | 100 GB                   | your site                                 |
+| 100 GB    | 4-of-8 (4 local, 4 remote)     | 100 GB                   | your site, or any 4 partners, but not both |
+
+No site may hold more than *n* − *k* atoms of a stripe (see [Placement](#placement)).
 
 ### Why trade instead of buy
 
@@ -170,6 +174,19 @@ the atom, so a plain stream cipher with no authentication tag can be used.
 That keeps every stored object exactly 1 MiB, with no tag overhead. A
 storage-only node never holds a key. Only a machine that reads or writes
 file data needs the master secret.
+
+### Placement
+
+Each holder carries a **site** label that the owner assigns, and the rule
+is that no site holds more than *n* − *k* atoms of a stripe, so losing any
+one site leaves at least *k*. Your own storage is a site like any other,
+and several devices in one house share a label. A mobile device such as a
+laptop is **its own site** by default. That treats it as independent of
+home, which overstates the guarantee if it is at home during a fire. An
+owner who wants the conservative count labels it with the same site as home.
+The protocol never verifies a label. A sensible default is that mobile
+devices cache atoms but hold at most one atom of a stripe, or none. See
+[index-format.md](index-format.md).
 
 Open points: the cipher (see the encryption note); how large the index gets (305,000 files at roughly 44 bytes per
 extent is only about 13 MB, and about 3.7 million atom roots at two-fold
