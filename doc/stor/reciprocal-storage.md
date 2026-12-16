@@ -177,16 +177,15 @@ file data needs the master secret.
 
 ### Placement
 
-Each holder carries a **site** label that the owner assigns, and the rule
-is that no site holds more than *n* − *k* atoms of a stripe, so losing any
-one site leaves at least *k*. Your own storage is a site like any other,
-and several devices in one house share a label. A mobile device such as a
-laptop is **its own site** by default. That treats it as independent of
-home, which overstates the guarantee if it is at home during a fire. An
-owner who wants the conservative count labels it with the same site as home.
-The protocol never verifies a label. A sensible default is that mobile
-devices cache atoms but hold at most one atom of a stripe, or none. See
-[index-format.md](index-format.md).
+A **site** is a fixed physical location, and each holder is a device at one
+site. The rule is that no site holds more than *n* − *k* atoms of a stripe,
+so losing any one site leaves at least *k*. Your own storage is a site like
+any other, and several devices in one house share one. The owner assigns
+the labels, and the protocol never verifies them. **Mobile devices such as
+phones and laptops are clients, not holders:** they may cache atoms they
+have read, but a cache is not a piece of any stripe and does not count
+toward placement. Data made on a mobile device is pushed to a fixed node.
+See [index-format.md](index-format.md).
 
 Open points: the cipher (see the encryption note); how large the index gets (305,000 files at roughly 44 bytes per
 extent is only about 13 MB, and about 3.7 million atom roots at two-fold

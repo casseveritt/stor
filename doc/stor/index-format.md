@@ -33,8 +33,8 @@ added next to `relpaths`, which is unchanged.
 - **Piece.** One stored atom of a stripe: its position, ciphertext root, key
   salt, holder and site. Each piece is a distinct ciphertext under its own
   key. Only when *k* = 1 is a piece a copy of another.
-- **Site.** A label for a failure domain, assigned by the owner to each
-  holder. Holders with the same site are assumed to be lost together.
+- **Site.** A fixed physical location, labelled by the owner. Holders at the
+  same site are assumed to be lost together.
 
 The code is **systematic**: positions 0 to *k* − 1 of a stripe are the data
 atoms themselves (encrypted), and positions *k* to *n* − 1 are the coded
@@ -130,13 +130,11 @@ each site, the pieces of a stripe held there must not exceed *n* − *k***,
 so losing any one site leaves at least *k* pieces. Your own storage is a
 site like any other. Several devices in one house share one label.
 
-A mobile holder such as a laptop is **its own site** by default. That
-treats it as independent of home, which overstates the guarantee if it is
-at home during a fire. An owner who wants the conservative count gives it
-the same label as home instead. No other rule is needed, because the label
-is the owner's judgment, and the protocol never verifies it. A sensible
-default is that mobile devices cache atoms but hold at most one piece per
-stripe, or none.
+Sites are fixed physical locations, and a holder is a device at one of
+them. Mobile devices such as phones and laptops are clients, not holders.
+They may cache atoms, but a cache is not a piece of any stripe and has no
+row in `pieces`. The label is the owner's judgment, and the protocol never
+verifies it.
 
 ## Versioning
 
