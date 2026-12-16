@@ -181,6 +181,25 @@ and the choice can change later without a flag day. The owner is the only
 reader of its own atoms, so this has no effect on partners or on
 interoperability between owners.
 
+**Measured (2026-12-15), on real owner-class machines, not storage-only
+hosts, which never need this.** Full 1 MiB atom encrypt, and a single 1 KiB
+range decrypt at a random offset, each cipher's Python `cryptography` (AES,
+ChaCha20) or `blake3` (keyed XOF) binding, no custom native code:
+
+| Host | Class | AES-256-CTR | ChaCha20 | BLAKE3 keyed output |
+|------|-------|------------:|---------:|---------------------:|
+| `p` (Pi 5) | ARM, has AES extensions | 1780 MB/s | 955 MB/s | 160 MB/s |
+| `r` (Pi 4) | ARM, no AES extensions | 97 MB/s | **346 MB/s** | 73 MB/s |
+| `wtf` | x86_64 desktop, AES-NI | 3105 MB/s | 3034 MB/s | 286 MB/s |
+
+This confirms the Pi 4 case the paragraph above anticipated: it has no AES
+hardware, so ChaCha20 beats the AES-256-CTR default there by 3.6x. Pi 5 and
+the x86 desktop both have AES hardware and favor the default. Range-decrypt
+cost for one 1 KiB read was single-digit to low-tens of microseconds for
+every cipher on every machine -- negligible next to any real network round
+trip, so cipher choice does not affect the per-challenge cost at this atom
+size. Concretely: **Pi 4 owners should not use the AES-256-CTR default.**
+
 **Seal before encrypting.** A key must never encrypt two different
 plaintexts, or the keystream is exposed. If a partly filled atom were
 encrypted with zero padding and completed later under the same salt, the

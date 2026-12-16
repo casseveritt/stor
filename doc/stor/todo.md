@@ -96,12 +96,15 @@ design should be written back into [index-format.md](index-format.md) and
 [reciprocal-storage.md](reciprocal-storage.md). Nothing here touches the
 existing store.
 
-1. **Benchmark the ciphers (ready).** On 1 MiB atoms, measure AES-256-CTR,
-   ChaCha20 and BLAKE3 keyed output (cipher ids 1, 2 and 3), including
-   encrypting a whole atom and decrypting one 1 KiB range at an offset.
-   Run it on each machine class: a Pi 4, a Pi 5, an x86 desktop, and the
-   hosts that will hold atoms. Report MB/s. This decides whether any owner
-   should not use the default.
+1. **Benchmark the ciphers -- done (2026-12-15).** Measured on owner-class
+   machines only (storage-only hosts never hold keys, so skipped, per
+   Cass): `p` (Pi 5, AES hardware), `r` (Pi 4, no AES hardware), `wtf`
+   (x86_64 desktop, AES-NI). Result: AES-256-CTR wins on Pi 5 and the x86
+   desktop, but ChaCha20 beats it 3.6x on the Pi 4, confirming the
+   no-AES-hardware case the design already called out. Range-decrypt cost
+   (one 1 KiB read) is negligible on every cipher/machine pair. Full
+   numbers and the recommendation (Pi 4 owners should not use the default)
+   are in reciprocal-storage.md's cipher section.
 2. **Choose and measure an erasure code (ready).** Pick a systematic
    Reed-Solomon implementation (over GF(256), or whatever fits the language).
    Check that any *k* of *n* stored atoms rebuild the data for 1-of-2,
