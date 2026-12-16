@@ -1,0 +1,182 @@
+# Index Format: Files, Atoms and Copies (Draft)
+
+*Status: draft, proposed 2026-12-15 and not yet agreed. This is the simple
+first format for the layer **above** the storage protocol described in
+[reciprocal-storage.md](reciprocal-storage.md). The protocol itself only
+stores, fetches, challenges and deletes encrypted 1 MiB atoms. Nothing here
+changes it, and the format can change without touching it. It is
+self-contained and builds on the existing catalog in
+[current-state.md](current-state.md).*
+
+---
+
+## What it is for
+
+The index answers four questions:
+
+1. Which bytes make up this file? (a path, then a list of extents)
+2. Where is each atom stored, and under which key? (copies)
+3. Is each stored atom still good? (state and last check)
+4. What must be found again after losing everything? (the superblock)
+
+It is one SQLite database, an extension of the existing catalog. Tables are
+added next to `relpaths`, which is unchanged.
+
+## Terms
+
+- **Atom.** 1 MiB of data, the unit of storage and hosting.
+- **Logical atom.** A data atom numbered in one growing sequence, 0, 1, 2
+  and so on. Files are laid out over logical atoms.
+- **Stripe.** *k* consecutive logical atoms, coded into *n* stored atoms.
+  Stripe *s* covers logical atoms *s*·*k* to *s*·*k* + *k* − 1. With
+  *k* = 1 a stripe is a logical atom and its copies are plain copies.
+- **Copy.** One stored atom of a stripe: its position, ciphertext root, key
+  salt and holder. Each copy is a distinct ciphertext under its own key.
+
+The code is **systematic**: positions 0 to *k* − 1 of a stripe are the data
+atoms themselves (encrypted), and positions *k* to *n* − 1 are the coded
+atoms. A normal read needs only the data positions and never decodes.
+
+## Tables
+
+```sql
+create table meta (
+  key   TEXT PRIMARY KEY,
+  value
+);
+-- format_version, atom_size_log2 (20 = 1 MiB), created
+
+create table relpaths (            -- unchanged from the existing catalog
+  b3sum, relpath, created DATETIME DEFAULT CURRENT_TIMESTAMP,
+  size INTEGER DEFAULT -1
+);
+
+create table files (
+  b3sum  BLOB PRIMARY KEY,         -- plaintext BLAKE3, 32 bytes
+  size   INTEGER NOT NULL
+);
+
+create table extents (
+  b3sum  BLOB    NOT NULL,         -- which file
+  seq    INTEGER NOT NULL,         -- order within the file, from 0
+  atom   INTEGER NOT NULL,         -- logical atom where this run starts
+  offset INTEGER NOT NULL,         -- byte offset within that atom, 0 to 2^20 - 1
+  len    INTEGER NOT NULL,         -- bytes; may run on into following atoms
+  PRIMARY KEY (b3sum, seq)
+);
+
+create table stripes (
+  stripe INTEGER PRIMARY KEY,
+  k      INTEGER NOT NULL,
+  n      INTEGER NOT NULL
+);
+
+create table copies (
+  stripe  INTEGER NOT NULL,
+  pos     INTEGER NOT NULL,        -- 0 to n - 1; below k is a data atom
+  root    BLOB    NOT NULL,        -- BLAKE3 root of the ciphertext, 32 bytes
+  salt    BLOB    NOT NULL,        -- 16 bytes; key = KDF(master secret, salt)
+  holder  BLOB,                    -- partner's public key, or a local store id
+  state   INTEGER NOT NULL,        -- 0 pending, 1 ok, 2 lost
+  checked INTEGER,                 -- time of the last good challenge, or null
+  PRIMARY KEY (stripe, pos)
+);
+```
+
+An extent is a contiguous run of the logical byte stream, starting `offset`
+bytes into logical atom `atom`. It may span any number of consecutive
+logical atoms, so a large file written contiguously is a single row, and a
+small file packed with others is one short row.
+
+The sort order of `extents` and the order of packing are the packer's
+business. The format does not constrain them.
+
+## Reading a file
+
+1. Look up `relpaths` for the path, then `files` for the size.
+2. Read its `extents` in `seq` order.
+3. For each extent, take the logical atoms it covers. Each is data position
+   `atom mod k` of stripe `atom div k`.
+4. Fetch that copy from its `holder`, check the ciphertext against `root`,
+   derive the key from the master secret and `salt`, decrypt, and cut out
+   the requested bytes.
+5. If a data copy is lost or unreachable, fetch *k* other copies of the
+   stripe, decode, and continue.
+
+A read at a byte offset in a file maps to one extent and one atom, which
+suits a read-only mount: one fetched atom is also the read-ahead unit.
+
+## Writing and changing
+
+Atoms are immutable. Adding a file appends data to the logical stream,
+opens new stripes when needed, and adds `files` and `extents` rows. Changing
+or deleting a file removes or replaces its rows. Atoms nothing references
+any more are reclaimed by a cleaner, which is a policy of the layer above,
+not part of this format. The format records what is stored. It does not say
+when to repair or reclaim.
+
+A repair is a new `copies` row (or an updated one) with a new `root`, `salt`
+and `holder`, and the old row marked lost.
+
+## Versioning
+
+`meta.format_version` starts at 1. A reader that does not know the version
+refuses to open the database. New optional columns or tables may be added
+within a version if readers can ignore them. Changing the meaning of an
+existing column needs a new version.
+
+## Backing up the index
+
+The index is one SQLite file. It is stored like any other file: packed into
+atoms, striped and encrypted, with its own rows. Those rows cannot live in
+the file they describe, so they are kept in a small separate record, the
+**superblock**, as a filesystem keeps one:
+
+| Field | Meaning |
+|-------|---------|
+| format version | of the superblock |
+| generation | increases with each backed-up index |
+| *k*, *n* | for the index file's stripes |
+| copies | for each stripe, each copy's position, root, salt and holder |
+| index size | in bytes, so the end of the last atom is known |
+
+The superblock is a few hundred bytes to a few KB. It is the only thing that
+must be found again after a total loss. How it is stored, protected and
+located is the **recovery** question and is deliberately not decided here.
+
+## Size
+
+Rough figures for the current archive (304,969 files, 1,952 GB, about 1.86
+million logical atoms):
+
+- `extents`: most files are one contiguous run, so about 305,000 rows, on the
+  order of 12 MB.
+- `copies`: about 3.7 million rows at two-fold redundancy, each roughly 70
+  bytes (32-byte root, 16-byte salt, holder, state, time), so on the order
+  of 250 MB before database overhead.
+- `files` and `relpaths`: as today, tens of MB.
+
+Several hundred MB in all, which is small beside the data and loads into
+memory on a Pi or a laptop. It will not fit on a microcontroller, which is
+fine, since those are storage-only nodes and never hold the index.
+
+## Left out for now
+
+- Snapshot history and rollback.
+- Signing the superblock, and anything else that needs recovery decided.
+- Sharing an index between owners.
+- Per-file attributes beyond what `relpaths` has (mode, owner, times).
+- Compression, which would sit inside the packer, below this format.
+- Any directory structure beyond `relpath` strings.
+
+## Open points
+
+- Whether `holder` should name the partner's public key, a local store, or
+  both with a separate address cache.
+- Whether `copies` needs a `bond` reference for accounting, or whether the
+  layer above derives that from `holder`.
+- Whether extents should be keyed by logical byte offset instead of
+  `(atom, offset)`. The two are equivalent. Byte offsets are simpler to
+  compute, `(atom, offset)` simpler to read.
+- How the cleaner picks atoms to rewrite, and what it does to the logical
+  numbering.

@@ -76,3 +76,5 @@ archive can no longer be browsed through hard links. Needed:
   to settle. See reciprocal-storage.md.
 - Replicating to another household device is a re-encrypt step run on the
   owner's machine, not an rsync of atoms.
+- Agree or revise the draft index format in [index-format.md](index-format.md)
+  before writing the packer and converter against it.

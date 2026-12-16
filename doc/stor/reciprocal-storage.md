@@ -624,9 +624,10 @@ Roughly in the order to take them. Repair is deliberately not on this
 list: it is policy in the layer above the protocol (see [Trust, recovery
 and repair](#trust-recovery-and-repair)).
 
-- [ ] **Manifest:** its format, versioning, and how often partners get a
-  new copy. (It needs only roots and sizes; the upper-tree cache is derived
-  and need not be stored.)
+- [ ] **Manifest and index:** a first draft is in
+  [index-format.md](index-format.md). Still to agree, and above the
+  protocol. Recovery of its superblock is separate. Also its versioning, and
+  how often partners get a new copy.
 - [ ] **Recovery:** a secret written down, or a passphrase with escrow held
   by partners?
 - [ ] **Maintenance (policy above the protocol):** how often to challenge,
