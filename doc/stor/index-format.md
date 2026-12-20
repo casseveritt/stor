@@ -28,8 +28,10 @@ added next to `relpaths`, which is unchanged.
 - **Logical atom.** A data atom numbered in one growing sequence, 0, 1, 2
   and so on. Files are laid out over logical atoms.
 - **Stripe.** *k* consecutive logical atoms, coded into *n* stored atoms.
-  Stripe *s* covers logical atoms *s*·*k* to *s*·*k* + *k* − 1. With
-  *k* = 1 a stripe is a logical atom and its pieces are plain copies.
+  A stripe records its first logical atom, so *k* and *n* may differ from
+  stripe to stripe (chosen when the stripe is formed, so data wanting the
+  same scheme is grouped together). Changing a scheme later means forming a
+  new stripe over the same atoms. With *k* = 1 a stripe is a logical atom and its pieces are plain copies.
 - **Piece.** One stored atom of a stripe: its position, ciphertext root, key
   salt, holder and site. Each piece is a distinct ciphertext under its own
   key. Only when *k* = 1 is a piece a copy of another.
@@ -39,6 +41,27 @@ added next to `relpaths`, which is unchanged.
 The code is **systematic**: positions 0 to *k* − 1 of a stripe are the data
 atoms themselves (encrypted), and positions *k* to *n* − 1 are the coded
 atoms. A normal read needs only the data positions and never decodes.
+
+## How the pieces fit
+
+```
+files (relpaths)          small files a, b, c       one large file d
+                                 |                    |          |
+                                 v                    v          v
+logical atoms (1 MiB)         [atom 0]   [atom 1]                [atom 2]
+                              '--- stripe 0: k=2, n=4 ---'   '- stripe 1: k=1, n=2 -'
+                                 |  erasure code + encrypt        |
+                                 v                                v
+pieces (own key, own root)  data0  data1  par2  par3          data0  copy1
+                            home   home   B     C             home   B
+```
+
+Files are packed into logical atoms. A stripe groups *k* atoms and codes
+them into *n* pieces, each encrypted under its own key. The first *k*
+pieces are the data itself, usually kept at your own site. The rest go to
+partners at other sites, with no site holding more than *n* − *k* pieces of
+a stripe. Partners see only pieces, never stripes or files. Different stripes
+can use different *k* and *n*.
 
 ## Tables
 
@@ -55,12 +78,15 @@ create table relpaths (            -- unchanged from the existing catalog
 );
 
 create table files (
-  b3sum  BLOB PRIMARY KEY,         -- plaintext BLAKE3, 32 bytes
+  b3sum  TEXT PRIMARY KEY,         -- plaintext BLAKE3, 64 hex chars, as in relpaths
   size   INTEGER NOT NULL
 );
+-- A row means "this content has been packed into atoms and has extents".
+-- relpaths is the plaintext catalog; files is the packed subset, which lets
+-- a resumable conversion tell what is done.
 
 create table extents (
-  b3sum  BLOB    NOT NULL,         -- which file
+  b3sum  TEXT    NOT NULL,         -- which file (hex, as in relpaths)
   seq    INTEGER NOT NULL,         -- order within the file, from 0
   atom   INTEGER NOT NULL,         -- logical atom where this run starts
   offset INTEGER NOT NULL,         -- byte offset within that atom, 0 to 2^20 - 1
@@ -69,15 +95,16 @@ create table extents (
 );
 
 create table stripes (
-  stripe INTEGER PRIMARY KEY,
-  k      INTEGER NOT NULL,
-  n      INTEGER NOT NULL
+  stripe     INTEGER PRIMARY KEY,
+  first_atom INTEGER NOT NULL UNIQUE,  -- first logical atom the stripe covers
+  k          INTEGER NOT NULL,         -- may differ between stripes
+  n          INTEGER NOT NULL
 );
 
 create table pieces (
   stripe  INTEGER NOT NULL,
   pos     INTEGER NOT NULL,        -- 0 to n - 1; below k is a data atom
-  root    BLOB    NOT NULL,        -- BLAKE3 root of the ciphertext, 32 bytes
+  root    TEXT    NOT NULL,        -- BLAKE3 root of the ciphertext, hex
   salt    BLOB    NOT NULL,        -- 16 bytes; key = KDF(master secret, salt)
   cipher  INTEGER NOT NULL DEFAULT 1,  -- 1 AES-256-CTR, 2 ChaCha20, 3 BLAKE3 keyed output
   holder  BLOB,                    -- partner's public key, or a local store id
@@ -101,7 +128,10 @@ business. The format does not constrain them.
 1. Look up `relpaths` for the path, then `files` for the size.
 2. Read its `extents` in `seq` order.
 3. For each extent, take the logical atoms it covers. Each is data position
-   `atom mod k` of stripe `atom div k`.
+   position `atom - first_atom` of the stripe with the greatest `first_atom` not
+   above `atom` (`select ... from stripes where first_atom <= ? order by
+   first_atom desc limit 1`). *k* may differ between stripes, so this is a
+   lookup, not arithmetic.
 4. Fetch that piece from its `holder`, check the ciphertext against `root`,
    derive the key from the master secret and `salt`, decrypt, and cut out
    the requested bytes.
@@ -197,12 +227,12 @@ million logical atoms):
 
 - `extents`: most files are one contiguous run, so about 305,000 rows, on the
   order of 12 MB.
-- `pieces`: about 3.7 million rows at two-fold redundancy, each roughly 70
-  bytes (32-byte root, 16-byte salt, holder, state, time), so on the order
-  of 250 MB before database overhead.
+- `pieces`: about 3.7 million rows at two-fold redundancy, each roughly 100
+  bytes (64-character hex root, 16-byte salt, holder, state, time), so on
+  the order of 370 MB before database overhead.
 - `files` and `relpaths`: as today, tens of MB.
 
-Several hundred MB in all, which is small beside the data and loads into
+Roughly 400 to 500 MB in all, which is small beside the data and loads into
 memory on a Pi or a laptop. It will not fit on a microcontroller, which is
 fine, since those are storage-only nodes and never hold the index.
 
@@ -227,40 +257,13 @@ fine, since those are storage-only nodes and never hold the index.
 - How the cleaner picks atoms to rewrite, and what it does to the logical
   numbering.
 
-## Review notes (2026-12-15)
+## Review notes (2026-12-15), resolved 2026-12-20
 
-Two things worth resolving before calling this agreed -- both would bite a
-packer or reader built against the schema as written:
-
-- **`b3sum`/`root` type mismatch with the existing catalog.** The real
-  production database stores `relpaths.b3sum` as a 64-character hex
-  **TEXT** string (checked directly against `/stor0/bkup/db`), but `files`,
-  `extents` and `pieces` here all specify `b3sum`/`root` as 32-byte raw
-  **BLOB**. Since `relpaths` is kept unchanged, any lookup or join between
-  it and the new tables needs an explicit hex<->blob conversion that isn't
-  mentioned anywhere. Simplest fix: use TEXT hex strings in the new tables
-  too, matching `relpaths` and every existing tool. This roughly doubles
-  the space `b3sum`/`root` columns need (and the `files`/`pieces` row
-  estimates in [Size](#size) with them), but that still stays well within
-  "several hundred MB... fine" once added up. Keeping BLOB for compactness
-  is also a legitimate choice, as long as the conversion layer is designed
-  and documented, not left implicit.
-- **"Reading a file" step 3 assumes `k` is a single global constant, but
-  `stripes` records `k` per row.** `atom mod k` / `atom div k` only
-  locates the right stripe if every stripe shares the same `k`. If `k` is
-  actually meant to vary over time (plausible, given "Changing
-  assumptions" in reciprocal-storage.md expects defaults to change), that
-  division is wrong -- finding a logical atom's stripe needs an actual
-  stripe-boundary lookup (e.g. a running atom count at each stripe's
-  start), not arithmetic. If `k` is in fact meant to be a true constant
-  for the archive's lifetime, storing it per-stripe is misleading and it
-  belongs in `meta` instead, with `stripes` only needing to record `n`
-  (or nothing, if `n` is constant too).
-
-One clarifying question, not necessarily a problem: **is `files` meant to
-be distinct from `relpaths`, or just derivable from it?** `select distinct
-b3sum, size from relpaths` already gives exactly what `files` stores. If
-`files` is meant to track something `relpaths` doesn't -- e.g. "has
-actually been packed into atoms, extents exist" as distinct from "is in
-the plaintext catalog" -- that's a real and useful distinction, just not
-stated here.
+- **Hash type.** The new tables use 64-character hex TEXT for `b3sum` and
+  `root`, matching `relpaths` and every existing tool, so nothing needs
+  converting. It costs some space (see [Size](#size)).
+- **Reading by atom number.** Stripes record `first_atom`, and a reader
+  finds a logical atom's stripe by range lookup, so *k* and *n* can differ
+  per stripe.
+- **`files` versus `relpaths`.** They are different: `files` is the set of
+  contents already packed into atoms.
