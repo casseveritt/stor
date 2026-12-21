@@ -199,7 +199,7 @@ class LocalHolder:
             raise IOError("not stored at %s" % self.hid)
         return self.segs.read(*loc)
 
-    def put(self, root, data):
+    def put(self, root, data, durable=True):
         if self.nxt is None:
             os.makedirs(os.path.join(self.dir, "segments"), exist_ok=True)
             self.nxt = next_free_slot(self.db, self.hid)
@@ -266,12 +266,16 @@ class RemoteHolder:
         self.db, self.hid, self.spec, self.pubkey = db, hid, spec, pubkey
         self.p = None
         self.dead = None
+        self.unsynced = False
+        self.lost_batch = False
 
     def connect(self):
         if self.dead:
             raise IOError(self.dead)
         if self.p and self.p.poll() is None:
             return
+        if self.p is not None and self.unsynced:
+            self.lost_batch = True  # the old process died holding puts nobody has synced
         try:
             self.p = subprocess.Popen(shlex.split(self.spec[len("proc:"):]), stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=None)
@@ -304,13 +308,22 @@ class RemoteHolder:
 
     def call(self, op, payload=b"", **kw):
         self.connect()
-        return self._call(op, payload, **kw)
+        try:
+            return self._call(op, payload, **kw)
+        except IOError:
+            if self.unsynced:
+                self.lost_batch = True
+            raise
 
     def get(self, root):
         return self.call("get", root=root)[1]
 
-    def put(self, root, data):
-        self.call("put", data, root=root)
+    def put(self, root, data, durable=True):
+        """With durable=False the holder may keep the atom in memory and cache until sync():
+        nothing sent since the last sync() counts as stored until sync() returns."""
+        self.call("put", data, root=root, durable=durable)
+        if not durable:
+            self.unsynced = True
 
     def delete(self, root):
         self.call("delete", root=root)
@@ -342,7 +355,15 @@ class RemoteHolder:
         return rc.verify_response(resp, bytes.fromhex(root), nonce, key)
 
     def sync(self):
-        pass  # the holder fsyncs before it acknowledges a put
+        """Make every put since the last sync durable at the holder, or raise. If the connection
+        dropped in between, the holder may have lost those puts, so this raises even though a
+        fresh holder process would happily say yes."""
+        if self.lost_batch:
+            self.lost_batch = self.unsynced = False
+            raise IOError("holder %s: connection lost with unsynced puts" % self.hid)
+        if self.unsynced:
+            self.call("sync")
+            self.unsynced = False
 
     def close(self):
         if self.p and self.p.poll() is None:
@@ -967,7 +988,7 @@ def cmd_stripe(a):
             salt = os.urandom(16)
             ct = crypt(a.cipher, derive_key(secret, salt), bytes(blk))
             root = blake3.blake3(ct).hexdigest()
-            pio.put(root, ct)
+            pio.put(root, ct, durable=False)
             db.execute("insert into pieces values (?,?,?,?,?,?,?,1,?)",
                        (stripe, pos, root, salt, a.cipher, a.parity_site, a.parity_site, int(time.time())))
             made += 1
@@ -1002,6 +1023,9 @@ def cmd_serve(a):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization as ser
     import reciprocal_challenge as rc, blake3_tree as bt
+    import b3native
+    native = b3native.available() and not a.no_native
+    print("holder: %s proofs" % ("native C" if native else "pure-Python (slow)"), file=sys.stderr)
     d = os.path.abspath(a.dir)
     os.makedirs(os.path.join(d, "segments"), exist_ok=True)
     kp = os.path.join(d, "holder.key")
@@ -1023,6 +1047,8 @@ def cmd_serve(a):
     rout = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)  # anything printed by mistake goes to stderr, never into the frames
     quota = a.quota_gb * 10**9 if a.quota_gb else None
+    dirty = False
+    puts = 0
 
     def loc_of(root):
         return db.execute("select seg, slot from atom_map where root=?", (root,)).fetchone()
@@ -1035,7 +1061,7 @@ def cmd_serve(a):
         try:
             out, payload = {"ok": True}, b""
             if op == "hello":
-                out.update(proto=PROTO, pubkey=pub)
+                out.update(proto=PROTO, pubkey=pub, native=native)
             elif op == "stat":
                 n = db.execute("select count(*) from atom_map").fetchone()[0]
                 vs = os.statvfs(d)
@@ -1054,10 +1080,20 @@ def cmd_serve(a):
                         if (n + 1) * ATOM > quota:
                             raise ValueError("quota reached")
                     segs.write(nxt, body)
-                    segs.sync()  # durable before we say yes
                     db.execute("insert into atom_map values (?,?,?)", (root, nxt // SLOTS_PER_SEG, nxt % SLOTS_PER_SEG))
-                    db.commit()
                     nxt += 1
+                    if hdr.get("durable", True):
+                        segs.sync()  # durable before we say yes
+                        db.commit()
+                    else:
+                        dirty = True  # held until the sender's sync
+                    puts += 1
+                    if a.die_after_puts and puts >= a.die_after_puts:
+                        os._exit(1)  # testing: die with the batch unsynced and uncommitted
+            elif op == "sync":
+                segs.sync()
+                db.commit()
+                dirty = False
             elif op == "get":
                 loc = loc_of(hdr["root"])
                 if loc is None:
@@ -1075,12 +1111,20 @@ def cmd_serve(a):
                     raise KeyError("not stored")
                 data = segs.read(*loc)
                 nonce = bytes.fromhex(hdr["nonce"])
-                chunks = [data[i:i + bt.CHUNK_LEN] for i in range(0, len(data), bt.CHUNK_LEN)]
-                root = bt.subtree_cv(chunks, 0, is_root=True)
-                chunk_bytes, siblings = bt.chunk_proof(chunks, 0, hdr["chunk"])
+                if native:
+                    root, cvs, nch = b3native.hash_cvs(data)  # re-hashes the whole atom: damage anywhere is seen
+                    if not 0 <= hdr["chunk"] < nch:
+                        raise ValueError("no such chunk")
+                    siblings = b3native.proof(cvs, nch, hdr["chunk"])
+                    chunk_bytes = data[hdr["chunk"] * bt.CHUNK_LEN:(hdr["chunk"] + 1) * bt.CHUNK_LEN]
+                else:
+                    chunks = [data[i:i + bt.CHUNK_LEN] for i in range(0, len(data), bt.CHUNK_LEN)]
+                    nch = len(chunks)
+                    root = bt.subtree_cv(chunks, 0, is_root=True)
+                    chunk_bytes, siblings = bt.chunk_proof(chunks, 0, hdr["chunk"])
                 ts = int(time.time())
                 sig = key.sign(rc._signed_message(root, hdr["chunk"], nonce, ts))
-                out.update(root=root.hex(), chunk=hdr["chunk"], n_chunks=len(chunks), nonce=hdr["nonce"], timestamp=ts,
+                out.update(root=root.hex(), chunk=hdr["chunk"], n_chunks=nch, nonce=hdr["nonce"], timestamp=ts,
                            siblings=[x.hex() for x in siblings], signature=sig.hex())
                 payload = chunk_bytes
             else:
@@ -1104,10 +1148,21 @@ def cmd_addholder(a):
     if io.remote:
         st = io.stat()
         db.commit()
-        print("holder %s registered, key pinned %s..., holds %d atoms, %.1f GB free" % (a.id, io.pubkey[:16], st["count"], st["free"] / 1e9))
+        print("holder %s registered, key pinned %s..., holds %d atoms, %.1f GB free, %s proofs" % (
+            a.id, io.pubkey[:16], st["count"], st["free"] / 1e9, "native" if io.info.get("native") else "pure-Python"))
         io.close()
     else:
         print("holder %s registered at %s" % (a.id, spec))
+
+
+def flush_moves(db, dst):
+    """The copies must be durable at the holder before the index says they exist."""
+    try:
+        dst.sync()
+    except IOError as e:
+        db.rollback()
+        sys.exit("holder did not confirm the last batch (%s); nothing from it was recorded, run move again" % e)
+    db.commit()
 
 
 def cmd_move(a):
@@ -1131,7 +1186,7 @@ def cmd_move(a):
             ct = src.get(root)
             if blake3.blake3(ct).hexdigest() != root:
                 raise IOError("source copy fails its root")
-            dst.put(root, ct)
+            dst.put(root, ct, durable=False)
         except IOError as e:
             failed += 1
             print("MOVE FAILED stripe %d pos %d: %s" % (stripe, pos, e), file=sys.stderr)
@@ -1140,8 +1195,8 @@ def cmd_move(a):
         done += 1
         nb += len(ct)
         if done % 64 == 0:
-            db.commit()
-    db.commit()
+            flush_moves(db, dst)
+    flush_moves(db, dst)
     dt = time.time() - t0
     print("copied %d pieces (%d bytes) from %s to %s, %d failed, %.1f s (%.1f MB/s)" % (
         done, nb, a.src, a.dst, failed, dt, nb / 1e6 / max(dt, 1e-9)))
@@ -1287,7 +1342,7 @@ def cmd_repair(a):
             ct = crypt(cipher, derive_key(secret, salt), blk)
             root = blake3.blake3(ct).hexdigest()
             try:
-                rd.holder_io(holder).put(root, ct)
+                rd.holder_io(holder).put(root, ct, durable=False)
             except IOError as e:
                 refused += 1
                 print("PUT FAILED stripe %d pos %d: %s" % (stripe, pos, e), file=sys.stderr)
@@ -1392,6 +1447,8 @@ def main():
     p.add_argument("--allow-weak", action="store_true", help="allow a site to hold more than n - k pieces of a stripe")
     p.set_defaults(fn=cmd_stripe)
     p = sp.add_parser("serve"); p.add_argument("--dir", required=True); p.add_argument("--quota-gb", type=float, default=0)
+    p.add_argument("--no-native", action="store_true", help="use the pure-Python proof code (for testing)")
+    p.add_argument("--die-after-puts", type=int, default=0, help="testing: exit abruptly after this many puts")
     p.set_defaults(fn=cmd_serve)
     p = sp.add_parser("addholder"); p.add_argument("--out", required=True); p.add_argument("--id", required=True)
     p.add_argument("--site"); p.add_argument("spec"); p.set_defaults(fn=cmd_addholder)

@@ -21,7 +21,8 @@ case ssh does the authenticating and encrypting, so the prototype adds neither.
 | hello | | | protocol version, the holder's public key |
 | stat | | | atom count, bytes, free space |
 | has | list of roots | | which are stored |
-| put | root | one atom (1 MiB) | ok. Refused unless the BLAKE3 root of the payload equals `root`. Durable (fsynced) before the reply. Idempotent. |
+| put | root, durable (default true) | one atom (1 MiB) | ok. Refused unless the BLAKE3 root of the payload equals `root`. With `durable` it is fsynced and committed before the reply; without, it counts as stored only after the next `sync`. Idempotent. |
+| sync | | | ok, once every put since the last sync is durable |
 | get | root | | the atom |
 | delete | root | | ok; the slot's disk space is released |
 | challenge | root, chunk index, nonce | | signed proof: the chunk plus the sibling path to the root |
@@ -36,6 +37,17 @@ The owner pins the holder's public key the first time it connects and refuses
 a different key afterwards. A challenge response carries the holder's signature
 over (root, chunk index, nonce, time); the owner checks the signature, the
 nonce, the clock skew and the proof against the root it already has.
+
+## Durability and batching
+
+A durable put costs an fsync and a database commit, about 160 ms on a USB hard
+disk, which limited copying to under 5 MB/s. Senders that move many atoms
+(`move`, `stripe`, `repair`) therefore send non-durable puts and call `sync`
+every 64 atoms, and record the atoms in their own index only after `sync`
+returns. If the connection drops while puts are unsynced, the sender's `sync`
+fails even if it reconnects, because the new holder process knows nothing
+about those puts, and the sender discards the batch. This copies at about 16
+MB/s on the same disk.
 
 ## Moving pieces to a holder
 
@@ -57,9 +69,12 @@ How many passes over how long is the node's policy, not part of this protocol.
 - No authentication beyond ssh; any process that can run the command can use
   the holder, including `delete`.
 - One request at a time, one atom per request.
-- A holder answers a challenge by re-hashing the atom with the pure-Python
-  reference code, about 2.4 s per challenge on a PC. It also means an honest
-  holder with damage anywhere in an atom fails every challenge on it, whereas a
-  holder that keeps a precomputed tree would answer only for undamaged chunks.
+- A holder answers a challenge by re-hashing the whole atom with the C core in
+  `b3tree.c` (about 2 to 3 ms per atom), falling back to the pure-Python
+  reference, about 1.2 s, only when no C compiler is available. Re-hashing means
+  an honest holder with damage anywhere in an atom fails every challenge on it,
+  whereas a holder that keeps a precomputed tree would answer only for
+  undamaged chunks. Measured on a Pi (p.local): 300 challenges on real pieces
+  in 9.6 s with a cold disk and 2.6 s warm.
 - Quotas and accounting are not implemented (the server has a crude
   `--quota-gb`).

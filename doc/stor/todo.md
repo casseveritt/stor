@@ -266,18 +266,25 @@ existing store.
    puts, delete releases the space (hole punching), a changed key refused, a
    missing holder command degrades to reads from the other pieces, bit rot
    detected by a challenge. Not yet run on another machine.
-   **For the stor session:** the pure-Python proof code takes about 2.4 s per
-   challenge (1.3 s per MiB just to hash), so checking 3,510 pieces takes over
-   two hours and a Pi would be several times slower. Wanted: a fast way to
-   produce the sibling path for a 1 MiB atom on the holder, either native
-   code for the chunk chaining values or the chaining values computed once
-   at `put` and kept next to the atom (about 32 KiB per atom), as
-   `sparse-verification.md` already suggests for the server. The interface
-   used is `blake3_tree.chunk_proof` and `subtree_cv`; the holder calls them
-   in `cmd_serve` and `reciprocal_challenge.verify_response` checks the
-   result. Whether a challenge should also check the whole atom's root
-   occasionally, since an honest holder that re-hashes catches damage
-   anywhere but a caching one does not, is a question for that session too.
+   **Fast challenges (2026-12-20).** The pure-Python proof code took about
+   2.4 s per challenge, so `scripts/b3tree.c` now does the chunk chaining
+   values, root, sibling path and verification in portable C (no
+   dependencies; builds on x86, Pi and, in principle, ESP-IDF), bound by
+   `b3native.py` with the Python code as a fallback. `test_b3tree.py` checks
+   it against `blake3_tree.py` and the `blake3` library: 1,047 checks across
+   sizes from 0 to 1 MiB, every sibling path identical, tampering rejected,
+   on x86 and on aarch64. Hash plus chunk values plus proof for a 1 MiB atom
+   takes 1.8 ms on x86 and 2.7 ms on the Pi, against 1,156 ms. Also
+   batching: a holder put used to fsync and commit each atom, limiting
+   copies to under 5 MB/s; senders now sync every 64 atoms (16 MB/s on the
+   same disk), and a dropped connection with unsynced puts discards the
+   batch (tested by killing the holder mid-batch).
+   **For the stor session:** review `b3tree.c`, and decide the holder policy
+   the prototype leaves open: it re-hashes the whole atom for every
+   challenge (damage anywhere is seen, 2 to 3 ms), where `sparse-verification.md`
+   proposes keeping the tree (about 32 KiB per atom) so a challenge reads
+   only one chunk. A SIMD or Rust version (`bao`) can replace the C core
+   later; the tree is defined by BLAKE3, and `test_b3tree.py` is the check.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.
