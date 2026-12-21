@@ -154,9 +154,18 @@ existing store.
    (1,952 distinct files, 3.68 GB, 2,016 relpaths) into
    `/stor0/atoms-trial`: 3,962 atoms (4.15 GB, 13% padding), index 2.5 MB,
    every file read back through the atoms matched its catalog hash (0 bad,
-   68 MB/s single-threaded). Still to do: try letting small files span atom
-   boundaries and compare padding against extra atom reads; test resuming an
-   interrupted import on a real store; the original text follows.
+   68 MB/s single-threaded). Packing variants on the same directory (all verified, 0 bad):
+   default (large files and small files all kept off atom boundaries) 3,962
+   atoms, 13.1% padding; `--straddle` (small files may span two atoms) 3,913
+   atoms, 10.4%; `--tight` (large files may also start mid-atom) 3,506
+   atoms, 0.02%, which is perfect packing. The padding was mostly the 791
+   large files each starting on a boundary (about half an atom each), not the
+   small files. Cost of tight packing: 329 of 1,161 small files (28%) span two
+   atoms, so reading one takes two atom reads; large files no longer start on a
+   boundary. Read-back speeds (68, 33, 30 MB/s) are not comparable, since the
+   first ran with a warm page cache. Still to do: measure the extra read cost
+   of spanning with a cold cache; test resuming an interrupted import on a
+   real store. The original text follows.
    **Original task:** Build
    the tables in [index-format.md](index-format.md), pack a sample directory
    of mixed sizes into 1 MiB atoms, write the extents, stripes and pieces,

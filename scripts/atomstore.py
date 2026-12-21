@@ -131,7 +131,9 @@ class Packer:
     """Streams file data into atoms. Large files start on an atom boundary.
     A file's rows are written to the index only once all its atoms are sealed."""
 
-    def __init__(self, db, segs, secret, cipher, stats):
+    def __init__(self, db, segs, secret, cipher, stats, straddle=False, tight=False):
+        self.straddle = straddle
+        self.tight = tight
         self.db, self.segs, self.secret, self.cipher, self.stats = db, segs, secret, cipher, stats
         r = db.execute("select max(first_atom) from stripes").fetchone()[0]
         self.next_atom = 0 if r is None else r + 1
@@ -194,6 +196,18 @@ class Packer:
             h.update(data)
             if h.hexdigest() != b3:
                 raise IOError("hash mismatch for %s" % path)
+            if self.straddle and size:
+                atom, off = self.next_atom, len(self.buf)
+                last = atom + (off + size - 1) // ATOM
+                self.pending.append((last, b3, size, [(atom, off, size)], relpaths))
+                view = memoryview(data)
+                while len(view):
+                    take = min(ATOM - len(self.buf), len(view))
+                    self.buf += view[:take]
+                    view = view[take:]
+                    if len(self.buf) == ATOM:
+                        self._seal()
+                return
             if self.buf and len(self.buf) + size > ATOM:
                 self._seal()
             atom, off = self.next_atom, len(self.buf)
@@ -205,9 +219,9 @@ class Packer:
                 return
             self.pending.append((atom, b3, size, extents, relpaths))
             return
-        if self.buf:
+        if self.buf and not self.tight:
             self._seal()
-        start_atom = self.next_atom
+        start_atom, start_off = self.next_atom, len(self.buf)
         total = 0
         with open(path, "rb") as f:
             while True:
@@ -221,7 +235,7 @@ class Packer:
                     self._seal()
         if total != size or h.hexdigest() != b3:
             raise IOError("hash or size mismatch for %s (orphan atoms left)" % path)
-        entry = (self.next_atom, b3, size, [(start_atom, 0, size)], relpaths)
+        entry = (self.next_atom, b3, size, [(start_atom, start_off, size)], relpaths)
         if self.buf:
             self.pending.append(entry)  # tail shares the open atom
         else:
@@ -247,7 +261,7 @@ def cmd_import(a):
         "where substr(relpath,1,?)=? group by b3sum order by m", (len(prefix), prefix)).fetchall()
     done = {r[0] for r in db.execute("select b3sum from files")}
     stats = dict(atoms=0, files=0, bytes=0, pad=0, skipped=0, errors=0)
-    pk = Packer(db, segs, secret, a.cipher, stats)
+    pk = Packer(db, segs, secret, a.cipher, stats, a.straddle or a.tight, a.tight)
     t0 = time.time()
     for n, (b3, size, _) in enumerate(rows):
         if b3 in done:
@@ -395,6 +409,8 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--secret", required=True)
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
+    p.add_argument("--straddle", action="store_true", help="let files of 1 MiB or less span two atoms")
+    p.add_argument("--tight", action="store_true", help="also let files over 1 MiB start mid-atom (implies --straddle)")
     p.set_defaults(fn=cmd_import)
     p = sp.add_parser("ls"); p.add_argument("--out", required=True); p.add_argument("prefix", nargs="?")
     p.set_defaults(fn=cmd_ls)
