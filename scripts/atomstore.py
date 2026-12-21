@@ -23,6 +23,8 @@ Commands:
     export   --out DIR --secret FILE [--prefix P] [--force] DEST
     mount    --out DIR --secret FILE MOUNTPOINT      (read-only FUSE, needs fusepy)
     verify   --out DIR --secret FILE [--sample N]
+    stripe   --out DIR --secret FILE --k K --n N [--parity-dir D --parity-site S]
+    scrub    --out DIR --secret FILE [--sample N]
     info     --out DIR
 """
 import argparse
@@ -57,8 +59,11 @@ create table if not exists pieces (
   stripe INTEGER NOT NULL, pos INTEGER NOT NULL, root TEXT NOT NULL,
   salt BLOB NOT NULL, cipher INTEGER NOT NULL DEFAULT 1, holder, site TEXT,
   state INTEGER NOT NULL, checked INTEGER, PRIMARY KEY (stripe, pos));
+create table if not exists holders (
+  id TEXT PRIMARY KEY, path TEXT NOT NULL, site TEXT NOT NULL);
 create table if not exists atom_map (
-  root TEXT PRIMARY KEY, seg INTEGER NOT NULL, slot INTEGER NOT NULL);
+  holder TEXT NOT NULL, root TEXT NOT NULL, seg INTEGER NOT NULL, slot INTEGER NOT NULL,
+  PRIMARY KEY (holder, root));
 create index if not exists relpaths_b3 on relpaths(b3sum);
 create index if not exists relpaths_rp on relpaths(relpath);
 """
@@ -92,10 +97,30 @@ def load_secret(path, create):
     return s
 
 
+def migrate(db):
+    """Bring an older index up to date: atom_map gains a holder column; the
+    holders table has the implicit local holder (path '' means the store dir)."""
+    cols = [r[1] for r in db.execute("pragma table_info(atom_map)")]
+    if cols and "holder" not in cols:
+        db.executescript("""
+            create table atom_map_new (holder TEXT NOT NULL, root TEXT NOT NULL, seg INTEGER NOT NULL,
+              slot INTEGER NOT NULL, PRIMARY KEY (holder, root));
+            insert into atom_map_new select 'local', root, seg, slot from atom_map;
+            drop table atom_map;
+            alter table atom_map_new rename to atom_map;""")
+    db.execute("create table if not exists holders (id TEXT PRIMARY KEY, path TEXT NOT NULL, site TEXT NOT NULL)")
+    db.execute("insert or ignore into holders values ('local', '', 'local')")
+    db.commit()
+
+
 def open_db(out):
     os.makedirs(os.path.join(out, "segments"), exist_ok=True)
     db = sqlite3.connect(os.path.join(out, "index.db"))
+    cols = [r[1] for r in db.execute("pragma table_info(atom_map)")]
+    if cols and "holder" not in cols:
+        migrate(db)
     db.executescript(SCHEMA)
+    migrate(db)
     db.execute("insert or ignore into meta values ('format_version', 1)")
     db.execute("insert or ignore into meta values ('atom_size_log2', 20)")
     db.commit()
@@ -138,9 +163,9 @@ class Packer:
         self.straddle = straddle
         self.tight = tight
         self.db, self.segs, self.secret, self.cipher, self.stats = db, segs, secret, cipher, stats
-        r = db.execute("select max(first_atom) from stripes").fetchone()[0]
-        self.next_atom = 0 if r is None else r + 1
-        self.next_slot = db.execute("select count(*) from atom_map").fetchone()[0]
+        r = db.execute("select max(first_atom + k) from stripes").fetchone()[0]
+        self.next_atom = 0 if r is None else r
+        self.next_slot = db.execute("select count(*) from atom_map where holder='local'").fetchone()[0]
         self.buf = bytearray()
         self.pending = []  # (last_atom, b3, size, extents, relpath_rows)
         self.since_commit = 0
@@ -155,7 +180,7 @@ class Packer:
         root = blake3.blake3(ct).hexdigest()
         slot = self.next_slot
         self.segs.write(slot, ct)
-        self.db.execute("insert into atom_map values (?,?,?)", (root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
+        self.db.execute("insert into atom_map values ('local',?,?,?)", (root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
         self.db.execute("insert into stripes values (?,?,1,1)", (atom_id, atom_id))
         self.db.execute("insert into pieces values (?,0,?,?,?,?,?,1,?)",
                         (atom_id, root, salt, self.cipher, "local", "local", int(time.time())))
@@ -303,40 +328,89 @@ def cmd_import(a):
             100.0 * (stats["pad"] + stats["align_pad"]) / (atoms * ATOM), dt, stats["bytes"] / 1e6 / max(dt, 1e-9)))
 
 
-def piece_for_atom(db, atom):
-    r = db.execute("select stripe, k, n from stripes where first_atom <= ? order by first_atom desc limit 1",
+def stripe_for_atom(db, atom):
+    r = db.execute("select stripe, first_atom, k, n from stripes where first_atom <= ? order by first_atom desc limit 1",
                    (atom,)).fetchone()
-    if r is None:
+    if r is None or atom >= r[1] + r[2]:
         raise KeyError("no stripe for atom %d" % atom)
-    stripe, k, n = r
-    if k != 1 or n != 1:
-        raise NotImplementedError("only k=1, n=1 stripes are readable so far")
-    return db.execute("select root, salt, cipher from pieces where stripe=? and pos=0", (stripe,)).fetchone()
+    return r
 
 
 class Reader:
     def __init__(self, out, secret):
+        self.out = out
         self.db = sqlite3.connect(os.path.join(out, "index.db"))
-        self.segs = Segments(out)
+        migrate(self.db)
+        self.segs = Segments(out)  # the local holder, used by writers that borrow the reader
+        self.holders = {}
         self.secret = secret
         self.cache = {}
         self.cache_max = 16
+        self.degraded = 0
+
+    def holder_segs(self, holder):
+        if holder not in self.holders:
+            r = self.db.execute("select path from holders where id=?", (holder,)).fetchone()
+            if r is None:
+                raise IOError("unknown holder %r" % holder)
+            self.holders[holder] = Segments(self.out if r[0] == "" else r[0])
+        return self.holders[holder]
+
+    def piece_plain(self, stripe, pos):
+        """Plaintext of one stored piece, checked against its root. Raises IOError if it
+        cannot be read or fails its root."""
+        row = self.db.execute("select root, salt, cipher, holder from pieces where stripe=? and pos=?",
+                              (stripe, pos)).fetchone()
+        if row is None:
+            raise IOError("no piece %d/%d" % (stripe, pos))
+        root, salt, cipher, holder = row
+        loc = self.db.execute("select seg, slot from atom_map where holder=? and root=?", (holder, root)).fetchone()
+        if loc is None:
+            raise IOError("piece %d/%d not stored at %s" % (stripe, pos, holder))
+        try:
+            ct = self.holder_segs(holder).read(*loc)
+        except OSError as e:
+            raise IOError("piece %d/%d unreadable at %s: %s" % (stripe, pos, holder, e))
+        if blake3.blake3(ct).hexdigest() != root:
+            raise IOError("piece %d/%d fails its root at %s" % (stripe, pos, holder))
+        return crypt(cipher, derive_key(self.secret, salt), ct)
 
     def atom(self, atom):
         if atom in self.cache:
             pt = self.cache.pop(atom)
             self.cache[atom] = pt
             return pt
-        root, salt, cipher = piece_for_atom(self.db, atom)
-        seg, slot = self.db.execute("select seg, slot from atom_map where root=?", (root,)).fetchone()
-        ct = self.segs.read(seg, slot)
-        if blake3.blake3(ct).hexdigest() != root:
-            raise IOError("atom %d fails its root" % atom)
-        pt = crypt(cipher, derive_key(self.secret, salt), ct)
-        self.cache[atom] = pt
+        stripe, first, k, n = stripe_for_atom(self.db, atom)
+        pos = atom - first
+        try:
+            pt = self.piece_plain(stripe, pos)
+            blocks = {atom: pt}
+        except IOError as first_err:
+            blocks = self.decode_stripe(stripe, first, k, n, first_err)
+            pt = blocks[atom]
+        for a, b in blocks.items():
+            self.cache[a] = b
         while len(self.cache) > self.cache_max:
             self.cache.pop(next(iter(self.cache)))
         return pt
+
+    def decode_stripe(self, stripe, first, k, n, why):
+        """Rebuild the data atoms of a stripe from any k readable pieces."""
+        import zfec
+        have, idx = [], []
+        for pos in range(n):
+            if len(have) == k:
+                break
+            try:
+                have.append(self.piece_plain(stripe, pos))
+                idx.append(pos)
+            except IOError:
+                continue
+        if len(have) < k:
+            raise IOError("stripe %d lost: only %d of %d needed pieces readable (%s)" % (stripe, len(have), k, why))
+        data = zfec.Decoder(k, n).decode(have, idx)
+        self.degraded += 1
+        return {first + i: bytes(data[i]) for i in range(k)}
 
     def read_range(self, b3, offset, size):
         """Bytes [offset, offset+size) of the file b3, without reading the rest."""
@@ -429,14 +503,20 @@ def cmd_verify(a):
     bad, t0, nb = 0, time.time(), 0
     for b3, size in rows:
         n = 0
-        for piece in rd.read_file(b3):
-            n += len(piece)
+        try:
+            for piece in rd.read_file(b3):
+                n += len(piece)
+            ok = rd.last == b3 and n == size
+        except IOError as e:
+            ok = False
+            print("UNREADABLE", b3, e, file=sys.stderr)
         nb += n
-        if rd.last != b3 or n != size:
+        if not ok:
             bad += 1
             print("BAD", b3, file=sys.stderr)
     dt = time.time() - t0
-    print("verified %d files (%d bytes) in %.1f s (%.1f MB/s); bad: %d" % (len(rows), nb, dt, nb / 1e6 / max(dt, 1e-9), bad))
+    print("verified %d files (%d bytes) in %.1f s (%.1f MB/s); bad: %d; stripes rebuilt from parity: %d" % (
+        len(rows), nb, dt, nb / 1e6 / max(dt, 1e-9), bad, rd.degraded))
     sys.exit(1 if bad else 0)
 
 
@@ -601,13 +681,157 @@ def cmd_bench(a):
         print("  all: mean %.1f ms over %d files" % (statistics.mean(allv), len(allv)))
 
 
+def site_counts(db, stripe):
+    out = {}
+    for (site,) in db.execute("select site from pieces where stripe=?", (stripe,)):
+        out[site] = out.get(site, 0) + 1
+    return out
+
+
+def regroup(db, k):
+    """Turn runs of k consecutive {1,1} stripes into one {k,k} stripe, reusing the
+    existing pieces. Metadata only: no data moves. Returns the number of groups made."""
+    rows = db.execute("select stripe, first_atom from stripes where k=1 and n=1 order by first_atom").fetchall()
+    groups, i = 0, 0
+    while i + k <= len(rows):
+        run = rows[i:i + k]
+        if all(run[j][1] == run[0][1] + j for j in range(k)):
+            first = run[0][1]
+            old = [r[0] for r in run]
+            pieces = [db.execute("select root, salt, cipher, holder, site, state, checked from pieces "
+                                 "where stripe=? and pos=0", (o,)).fetchone() for o in old]
+            db.executemany("delete from pieces where stripe=?", [(o,) for o in old])
+            db.executemany("delete from stripes where stripe=?", [(o,) for o in old])
+            db.execute("insert into stripes values (?,?,?,?)", (first, first, k, k))
+            for pos, pc in enumerate(pieces):
+                db.execute("insert into pieces values (?,?,?,?,?,?,?,?,?)", (first, pos) + tuple(pc))
+            groups += 1
+            i += k
+        else:
+            i += 1
+    db.commit()
+    return groups
+
+
+def cmd_stripe(a):
+    import zfec
+    secret = load_secret(a.secret, False)
+    db = open_db(a.out)
+    k, parity = a.k, a.n - a.k
+    if parity < 0 or k < 1:
+        sys.exit("need n >= k >= 1")
+    if a.n > 255:
+        sys.exit("n must be at most 255")
+    if parity > 0 and (not a.parity_dir or not a.parity_site):
+        sys.exit("--parity-dir and --parity-site are needed to add parity")
+    # placement rule, checked before anything changes: the local site holds k pieces of a
+    # {k,k} stripe, and the new site would hold up to parity of them; no site may hold more
+    # than n - k.
+    if parity > 0 and not a.allow_weak:
+        worst = max(k if k > 1 else 1, parity)
+        if worst > parity:
+            sys.exit("placement: the local site would hold %d pieces of each stripe but only %d may be lost "
+                     "(n - k = %d); use a larger n or --allow-weak" % (worst, parity, parity))
+    # stage 1: regroup {1,1} stripes into {k,k}
+    if k > 1:
+        g = regroup(db, k)
+        print("regrouped %d groups of %d atoms into {%d,%d} stripes (metadata only)" % (g, k, k, k))
+    if parity == 0:
+        return
+    # register the parity holder
+    pdir = os.path.abspath(a.parity_dir)
+    os.makedirs(os.path.join(pdir, "segments"), exist_ok=True)
+    r = db.execute("select path, site from holders where id=?", (a.parity_site,)).fetchone()
+    if r and (r[0] != pdir or r[1] != a.parity_site):
+        sys.exit("holder %s already registered at %s" % (a.parity_site, r[0]))
+    db.execute("insert or ignore into holders values (?,?,?)", (a.parity_site, pdir, a.parity_site))
+    db.commit()
+    # placement check: no site may hold more than n - k pieces of a stripe
+    stripes = db.execute("select stripe, first_atom, k, n from stripes where n < k + ? order by first_atom",
+                         (parity,)).fetchall()
+    for stripe, first, sk, sn in stripes[:1] + stripes[-1:]:
+        counts = site_counts(db, stripe)
+        counts[a.parity_site] = counts.get(a.parity_site, 0) + (sk + parity - sn)
+        worst = max(counts.values())
+        if worst > parity and not a.allow_weak:
+            sys.exit("placement: a site would hold %d pieces of stripe %d but only %d may be lost "
+                     "(n - k = %d); use a larger n, more parity sites, or --allow-weak" % (worst, stripe, parity, parity))
+    rd = Reader(a.out, secret)
+    psegs = Segments(pdir)
+    slot = db.execute("select count(*) from atom_map where holder=?", (a.parity_site,)).fetchone()[0]
+    made = done = 0
+    t0 = time.time()
+    for stripe, first, sk, sn in stripes:
+        want = list(range(sn, sk + parity))
+        data = [rd.atom(first + i) for i in range(sk)]
+        blocks = zfec.Encoder(sk, sk + parity).encode(data, want)
+        for pos, blk in zip(want, blocks):
+            salt = os.urandom(16)
+            ct = crypt(a.cipher, derive_key(secret, salt), bytes(blk))
+            root = blake3.blake3(ct).hexdigest()
+            psegs.write(slot, ct)
+            db.execute("insert into atom_map values (?,?,?,?)", (a.parity_site, root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
+            db.execute("insert into pieces values (?,?,?,?,?,?,?,1,?)",
+                       (stripe, pos, root, salt, a.cipher, a.parity_site, a.parity_site, int(time.time())))
+            slot += 1
+            made += 1
+        db.execute("update stripes set n=? where stripe=?", (sk + parity, stripe))
+        done += 1
+        if done % 64 == 0:
+            psegs.sync()
+            db.commit()
+        if done % 500 == 0:
+            print("%d/%d stripes, %d parity pieces, %.0f s" % (done, len(stripes), made, time.time() - t0), file=sys.stderr)
+    psegs.sync()
+    db.commit()
+    dt = time.time() - t0
+    print("added %d parity pieces to %d stripes at holder %s in %.1f s" % (made, done, a.parity_site, dt))
+
+
+def cmd_scrub(a):
+    """Check every stored piece against its root, and every parity piece against a fresh
+    encoding of the stripe's data pieces."""
+    import zfec
+    rd = Reader(a.out, load_secret(a.secret, False))
+    stripes = rd.db.execute("select stripe, first_atom, k, n from stripes order by first_atom").fetchall()
+    if a.sample:
+        import random
+        stripes = random.sample(stripes, min(a.sample, len(stripes)))
+    pieces = bad = parity_bad = lost_stripes = 0
+    t0 = time.time()
+    for stripe, first, k, n in stripes:
+        plain, missing = {}, []
+        for pos in range(n):
+            try:
+                plain[pos] = rd.piece_plain(stripe, pos)
+                pieces += 1
+            except IOError as e:
+                bad += 1
+                missing.append(pos)
+                print("BAD piece", stripe, pos, e, file=sys.stderr)
+        if len(plain) < k:
+            lost_stripes += 1
+            continue
+        if n > k and all(i in plain for i in range(k)):
+            enc = zfec.Encoder(k, n).encode([plain[i] for i in range(k)], [p for p in range(k, n) if p in plain])
+            for p, e in zip([p for p in range(k, n) if p in plain], enc):
+                if bytes(e) != plain[p]:
+                    parity_bad += 1
+                    print("PARITY MISMATCH", stripe, p, file=sys.stderr)
+    print("scrubbed %d stripes, %d pieces readable, %d bad pieces, %d parity mismatches, %d stripes below k, %.1f s" % (
+        len(stripes), pieces, bad, parity_bad, lost_stripes, time.time() - t0))
+    sys.exit(1 if (bad or parity_bad or lost_stripes) else 0)
+
+
 def cmd_info(a):
     db = sqlite3.connect(os.path.join(a.out, "index.db"))
     q = lambda s: db.execute(s).fetchone()[0]
     print("files", q("select count(*) from files"), "relpaths", q("select count(*) from relpaths"),
-          "atoms", q("select count(*) from stripes"), "extents", q("select count(*) from extents"))
+          "data atoms", q("select coalesce(sum(k),0) from stripes"), "extents", q("select count(*) from extents"))
     print("data bytes", q("select coalesce(sum(size),0) from files"),
-          "atom bytes", q("select count(*) from stripes") * ATOM)
+          "data atom bytes", q("select coalesce(sum(k),0) from stripes") * ATOM)
+    print("stripes by scheme:", db.execute("select k, n, count(*) from stripes group by k, n order by k, n").fetchall())
+    print("pieces by holder:", db.execute("select holder, site, count(*) from pieces group by holder, site").fetchall())
     print("index.db bytes", os.path.getsize(os.path.join(a.out, "index.db")))
 
 
@@ -641,6 +865,14 @@ def main():
     p.add_argument("dest"); p.set_defaults(fn=cmd_export)
     p = sp.add_parser("mount"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
     p.add_argument("--background", action="store_true"); p.add_argument("mountpoint"); p.set_defaults(fn=cmd_mount)
+    p = sp.add_parser("stripe"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
+    p.add_argument("--k", type=int, required=True); p.add_argument("--n", type=int, required=True)
+    p.add_argument("--parity-dir"); p.add_argument("--parity-site")
+    p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
+    p.add_argument("--allow-weak", action="store_true", help="allow a site to hold more than n - k pieces of a stripe")
+    p.set_defaults(fn=cmd_stripe)
+    p = sp.add_parser("scrub"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
+    p.add_argument("--sample", type=int, default=0); p.set_defaults(fn=cmd_scrub)
     p = sp.add_parser("bench"); p.add_argument("--out", required=True, nargs="+"); p.add_argument("--secret", required=True)
     p.add_argument("--n", type=int, default=300); p.add_argument("--seed", type=int, default=1)
     p.add_argument("--max-size", type=int, default=ATOM); p.set_defaults(fn=cmd_bench)

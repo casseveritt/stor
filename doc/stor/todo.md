@@ -221,6 +221,25 @@ existing store.
    **Original task:** `ls`, `find`, `stat`, `put`, `get`, `verify` and
    `export` over the packed sample, sharing one index code path. Then a
    read-only FUSE mount that reads a range by fetching one atom.
+6b. **Striping on the sample -- {2,2} and {2,4} done (2026-12-20).**
+   `atomstore.py stripe --k 2 --n 4 --parity-dir D --parity-site S`
+   regrouped the trial store (3,510 atoms) into 1,755 `{2,2}` stripes
+   (metadata only), then added 3,510 parity pieces, each encrypted under
+   its own salt, at a second holder, in 184 s. `scrub` read every piece
+   against its root and re-encoded every stripe: 7,020 pieces, 0 bad, 0
+   parity mismatches. With the local segments moved away, all 1,952 files
+   read back correctly from parity alone (3,659 reads rebuilt a stripe;
+   29.7 MB/s against 51.8 MB/s healthy, one-core CPU decode), and with the
+   parity holder away they read back correctly from the data pieces. On
+   small stores I also checked a corrupted data piece (read rebuilt it,
+   scrub reported it), raising {2,4} to {2,6} with a third holder, losing
+   two of three holders, and migrating an index made before holders
+   existed. Limits: the second holder is a directory on the same drive, so
+   this tests the code, not the failure domains; placement is checked
+   against the rule but nothing yet repairs a lost piece; and the leftover
+   odd atom of a store becomes a `{1,3}` stripe. Not yet done: repair
+   (rewriting a lost piece under a fresh salt), moving parity over a
+   network, and stripes whose `k` and `n` differ across the catalog.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.

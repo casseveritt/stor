@@ -101,13 +101,27 @@ create table stripes (
   n          INTEGER NOT NULL
 );
 
+create table holders (             -- prototype: where each holder's segment files are
+  id    TEXT PRIMARY KEY,
+  path  TEXT NOT NULL,             -- directory with segments/; '' means the store directory itself
+  site  TEXT NOT NULL
+);
+
+create table atom_map (            -- local, rebuildable: where a stored piece lives at a holder
+  holder TEXT NOT NULL,
+  root   TEXT NOT NULL,
+  seg    INTEGER NOT NULL,
+  slot   INTEGER NOT NULL,
+  PRIMARY KEY (holder, root)
+);
+
 create table pieces (
   stripe  INTEGER NOT NULL,
   pos     INTEGER NOT NULL,        -- 0 to n - 1; below k is a data atom
   root    TEXT    NOT NULL,        -- BLAKE3 root of the ciphertext, hex
   salt    BLOB    NOT NULL,        -- 16 bytes; key = KDF(master secret, salt)
   cipher  INTEGER NOT NULL DEFAULT 1,  -- 1 AES-256-CTR, 2 ChaCha20, 3 BLAKE3 keyed output
-  holder  BLOB,                    -- partner's public key, or a local store id
+  holder  TEXT,                    -- a `holders.id`; in the prototype a store directory, later a partner's key
   site    TEXT,                    -- the holder's failure-domain label
   state   INTEGER NOT NULL,        -- 0 pending, 1 ok, 2 lost
   checked INTEGER,                 -- time of the last good challenge, or null
@@ -244,6 +258,24 @@ fine, since those are storage-only nodes and never hold the index.
 - Per-file attributes beyond what `relpaths` has (mode, owner, times).
 - Compression, which would sit inside the packer, below this format.
 - Any directory structure beyond `relpath` strings.
+
+## Striping as built (2026-12-20)
+
+`atomstore.py stripe` does striping in two stages. Regrouping turns runs of
+`k` consecutive `{1,1}` stripes into one `{k,k}` stripe and only rewrites
+`stripes` and `pieces` rows (the encrypted pieces do not move). Adding
+parity reads each stripe's `k` data atoms, computes the parity pieces with
+`zfec`, gives each its own salt and key, and stores them at a named holder
+(a separate segment directory). Raising `n` later (say {2,4} to {2,6} with
+a third holder) computes only the new positions, because `zfec` parity for
+position `p` does not depend on `n`. A stripe whose atoms are fewer than `k`
+at the end of the stream stays `{1,n}`, which is plain replication.
+The placement rule is checked before anything changes: no holder's site
+may hold more than `n - k` pieces of a stripe. Reads rebuild a missing or
+bad piece from any `k` readable pieces of its stripe, and scrub checks every
+piece against its root and every parity piece against a fresh encoding.
+Opening an index made before this change adds the `holder` column to
+`atom_map` and the implicit `local` holder.
 
 ## Open points
 
