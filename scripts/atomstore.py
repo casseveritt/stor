@@ -26,6 +26,7 @@ Commands:
     stripe   --out DIR --secret FILE --k K --n N [--parity-dir D --parity-site S]
     serve    --dir DIR                                 (a holder process; speaks frames on stdin/stdout)
     addholder --out DIR --id ID [--site S] SPEC       (SPEC: a directory, or proc:COMMAND)
+    place    --out DIR --sites H1,H2,... [--prefix P]   (spread each stripe's pieces over sites, in rotation)
     move     --out DIR --from H --to H2 [--limit N]    (copy pieces byte for byte; source stays)
     check    --out DIR [--sample N]                    (challenge the copies, count passes)
     finish   --out DIR --passes N --days D             (make the copy the home, delete the source)
@@ -218,6 +219,15 @@ class LocalHolder:
 
     def sync(self):
         self.segs.sync()
+
+    def challenge(self, root, chunk=None):
+        """A directory holder is read directly, so the 'challenge' is a full read checked against
+        the root (there is no one to sign anything)."""
+        try:
+            ok = blake3.blake3(self.get(root)).hexdigest() == root
+        except OSError as e:
+            return False, str(e)
+        return ok, "ok" if ok else "root mismatch"
 
 
 def send_frame(w, header, payload=b""):
@@ -516,9 +526,19 @@ def cmd_import(a):
     segs = Segments(a.out)
     src = sqlite3.connect("file:%s?mode=ro" % a.catalog, uri=True)
     prefix = a.prefix
-    rows = src.execute(
-        "select b3sum, size, min(relpath) m from relpaths "
-        "where substr(relpath,1,?)=? group by b3sum order by m", (len(prefix), prefix)).fetchall()
+    # One pass over the catalog: files in order of their first relpath, each with all its relpaths
+    # under the prefix. (A lookup per file would scan the whole catalog every time: the source
+    # catalog has no indexes, and that took 68 ms a file.)
+    order, sizes, rps_by = [], {}, {}
+    for b3, size, rel in src.execute(
+            "select b3sum, size, relpath from relpaths where substr(relpath,1,?)=? order by relpath",
+            (len(prefix), prefix)):
+        if b3 not in rps_by:
+            rps_by[b3] = []
+            sizes[b3] = size
+            order.append(b3)
+        rps_by[b3].append(rel)
+    rows = [(b3, sizes[b3], None) for b3 in order]
     done = {r[0] for r in db.execute("select b3sum from files")}
     stats = dict(atoms=0, files=0, bytes=0, pad=0, align_pad=0, skipped=0, errors=0)
     pk = Packer(db, segs, secret, a.cipher, stats, a.pack != "aligned", a.pack == "tight", a.align)
@@ -527,9 +547,7 @@ def cmd_import(a):
         if b3 in done:
             stats["skipped"] += 1
             continue
-        rps = [r[0] for r in src.execute(
-            "select relpath from relpaths where b3sum=? and substr(relpath,1,?)=? order by relpath",
-            (b3, len(prefix), prefix))]
+        rps = rps_by[b3]
         path = os.path.join(a.files, b3[:2], b3)
         try:
             pk.add_file(b3, size, path, rps)
@@ -907,29 +925,87 @@ def site_counts(db, stripe):
     return out
 
 
-def regroup(db, k):
-    """Turn runs of k consecutive {1,1} stripes into one {k,k} stripe, reusing the
-    existing pieces. Metadata only: no data moves. Returns the number of groups made."""
-    rows = db.execute("select stripe, first_atom from stripes where k=1 and n=1 order by first_atom").fetchall()
-    groups, i = 0, 0
-    while i + k <= len(rows):
-        run = rows[i:i + k]
-        if all(run[j][1] == run[0][1] + j for j in range(k)):
-            first = run[0][1]
-            old = [r[0] for r in run]
-            pieces = [db.execute("select root, salt, cipher, holder, site, state, checked from pieces "
-                                 "where stripe=? and pos=0", (o,)).fetchone() for o in old]
-            db.executemany("delete from pieces where stripe=?", [(o,) for o in old])
-            db.executemany("delete from stripes where stripe=?", [(o,) for o in old])
-            db.execute("insert into stripes values (?,?,?,?)", (first, first, k, k))
-            for pos, pc in enumerate(pieces):
-                db.execute("insert into pieces values (?,?,?,?,?,?,?,?,?)", (first, pos) + tuple(pc))
+def atoms_for_prefixes(db, prefixes):
+    """Sorted logical atom ids that hold any byte of a file whose relpath starts with one of
+    the prefixes."""
+    atoms = set()
+    for pre in prefixes:
+        for atom, off, ln in db.execute(
+                "select e.atom, e.offset, e.len from extents e join (select distinct b3sum from relpaths "
+                "where substr(relpath, 1, ?) = ?) r on r.b3sum = e.b3sum", (len(pre), pre)):
+            if ln > 0:
+                atoms.update(range(atom + off // ATOM, atom + (off + ln - 1) // ATOM + 1))
+    return sorted(atoms)
+
+
+def _convert_run(db, run, k):
+    """Replace k consecutive {1,1} stripes (atoms `run`) by one {k,k} stripe, reusing pieces."""
+    old = []
+    for atom in run:
+        r = db.execute("select stripe from stripes where first_atom=? and k=1 and n=1", (atom,)).fetchone()
+        old.append(r[0])
+    pieces = [db.execute("select root, salt, cipher, holder, site, state, checked from pieces "
+                         "where stripe=? and pos=0", (o,)).fetchone() for o in old]
+    first = run[0]
+    db.executemany("delete from pieces where stripe=?", [(o,) for o in old])
+    db.executemany("delete from stripes where stripe=?", [(o,) for o in old])
+    db.execute("insert into stripes values (?,?,?,?)", (first, first, k, k))
+    for pos, pc in enumerate(pieces):
+        db.execute("insert into pieces values (?,?,?,?,?,?,?,?,?)", (first, pos) + tuple(pc))
+
+
+def regroup(db, k, atoms=None):
+    """Turn runs of k consecutive {1,1} stripes into one {k,k} stripe, reusing the existing
+    pieces. Metadata only: no data moves. With `atoms` (sorted atom ids), only those atoms
+    are regrouped; a run that does not fill the last stripe borrows the next (or else the
+    previous) unselected {1,1} atom, a free upgrade for it, and if there is none the atom
+    stays alone. Returns (groups made, atoms left alone)."""
+    single = {r[0] for r in db.execute("select first_atom from stripes where k=1 and n=1")}
+    if atoms is None:
+        want = sorted(single)
+    else:
+        want = [x for x in atoms if x in single]
+    groups, alone, used, i = 0, [], set(), 0
+    while i < len(want):
+        j = i
+        while j + 1 < len(want) and want[j + 1] == want[j] + 1:
+            j += 1
+        run = want[i:j + 1]
+        i = j + 1
+        n_full = len(run) // k
+        for c in range(n_full):
+            chunk = run[c * k:(c + 1) * k]
+            _convert_run(db, chunk, k)
+            used.update(chunk)
             groups += 1
-            i += k
-        else:
-            i += 1
+        rest = run[n_full * k:]
+        if rest:
+            need = k - len(rest)
+            fwd = [rest[-1] + d for d in range(1, need + 1)]
+            back = [rest[0] - d for d in range(need, 0, -1)]
+            if atoms is not None and all(a in single and a not in used for a in fwd):
+                _convert_run(db, rest + fwd, k)
+                used.update(rest + fwd)
+                groups += 1
+            elif atoms is not None and all(a in single and a not in used for a in back):
+                _convert_run(db, back + rest, k)
+                used.update(back + rest)
+                groups += 1
+            else:
+                alone.extend(rest)
     db.commit()
-    return groups
+    return groups, alone
+
+
+def stripes_covering(db, atoms):
+    """(stripe, first_atom, k, n) for every stripe that contains one of the sorted atoms."""
+    out, ai = [], 0
+    for stripe, first, k, n in db.execute("select stripe, first_atom, k, n from stripes order by first_atom"):
+        while ai < len(atoms) and atoms[ai] < first:
+            ai += 1
+        if ai < len(atoms) and atoms[ai] < first + k:
+            out.append((stripe, first, k, n))
+    return out
 
 
 def cmd_stripe(a):
@@ -952,9 +1028,16 @@ def cmd_stripe(a):
             sys.exit("placement: the local site would hold %d pieces of each stripe but only %d may be lost "
                      "(n - k = %d); use a larger n or --allow-weak" % (worst, parity, parity))
     # stage 1: regroup {1,1} stripes into {k,k}
+    selected = None
+    if a.prefix:
+        selected = atoms_for_prefixes(db, a.prefix)
+        if not selected:
+            sys.exit("no files under those prefixes")
+        print("selected %d atoms for %d prefix(es)" % (len(selected), len(a.prefix)))
     if k > 1:
-        g = regroup(db, k)
-        print("regrouped %d groups of %d atoms into {%d,%d} stripes (metadata only)" % (g, k, k, k))
+        g, alone = regroup(db, k, selected)
+        print("regrouped %d groups of %d atoms into {%d,%d} stripes (metadata only)%s" % (
+            g, k, k, k, ", %d atoms left alone" % len(alone) if alone else ""))
     if parity == 0:
         return
     # register the parity holder
@@ -967,8 +1050,13 @@ def cmd_stripe(a):
     db.execute("insert or ignore into holders (id, path, site) values (?,?,?)", (a.parity_site, pdir, a.parity_site))
     db.commit()
     # placement check: no site may hold more than n - k pieces of a stripe
-    stripes = db.execute("select stripe, first_atom, k, n from stripes where n < k + ? order by first_atom",
-                         (parity,)).fetchall()
+    if selected is None:
+        stripes = db.execute("select stripe, first_atom, k, n from stripes where n < k + ? order by first_atom",
+                             (parity,)).fetchall()
+    else:
+        # only the stripes the selection touches, and only those of this k (or a lone atom, which
+        # becomes a replicated {1,n} stripe); other stripes keep the scheme they have
+        stripes = [r for r in stripes_covering(db, selected) if r[2] in (k, 1) and r[3] < r[2] + parity]
     for stripe, first, sk, sn in stripes[:1] + stripes[-1:]:
         counts = site_counts(db, stripe)
         counts[a.parity_site] = counts.get(a.parity_site, 0) + (sk + parity - sn)
@@ -1216,6 +1304,75 @@ def cmd_move(a):
     sys.exit(1 if failed else 0)
 
 
+def cmd_place(a):
+    """Spread the pieces of multi-piece stripes over the given holders, one position per site in
+    rotation (stripe i, position p goes to site (i + p) mod number of sites), by copying each piece
+    that is not already where the plan wants it. The copies wait in `moves` like any other, for
+    `check` and `finish`. Refuses a plan that puts more than n - k pieces of a stripe at one site."""
+    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    rd = Reader(a.out, None, db=db)
+    sites = a.sites.split(",")
+    info = {}
+    for h in sites:
+        r = db.execute("select site from holders where id=?", (h,)).fetchone()
+        if r is None:
+            sys.exit("unknown holder %r (see addholder)" % h)
+        info[h] = r[0]
+    stripes = db.execute("select stripe, first_atom, k, n from stripes where n > k or k > 1 order by first_atom").fetchall()
+    if a.prefix:
+        want = {r[0] for r in stripes_covering(db, atoms_for_prefixes(db, a.prefix))}
+        stripes = [r for r in stripes if r[0] in want]
+    if not stripes:
+        sys.exit("no stripes to place")
+    plan, bad = [], 0
+    for idx, (stripe, first, k, n) in enumerate(stripes):
+        per_site = {}
+        for pos in range(n):
+            h = sites[(idx + pos) % len(sites)]
+            per_site[info[h]] = per_site.get(info[h], 0) + 1
+            plan.append((stripe, pos, h))
+        if max(per_site.values()) > n - k and not a.allow_weak:
+            bad += 1
+    if bad:
+        sys.exit("placement: %d of %d stripes would put more than n - k pieces at one site with %d sites; "
+                 "use more sites or --allow-weak" % (bad, len(stripes), len(sites)))
+    todo = []
+    pending = {(r[0], r[1]) for r in db.execute("select stripe, pos from moves")}
+    for stripe, pos, h in plan:
+        root, holder = db.execute("select root, holder from pieces where stripe=? and pos=?", (stripe, pos)).fetchone()
+        if holder != h and (stripe, pos) not in pending:
+            todo.append((stripe, pos, root, holder, h))
+    if a.limit:
+        todo = todo[:a.limit]
+    done = failed = nb = 0
+    dirty = set()
+    t0 = time.time()
+    for stripe, pos, root, src, dst in todo:
+        try:
+            ct = rd.holder_io(src).get(root)
+            if blake3.blake3(ct).hexdigest() != root:
+                raise IOError("source copy fails its root")
+            rd.holder_io(dst).put(root, ct, durable=False)
+        except IOError as e:
+            failed += 1
+            print("PLACE FAILED stripe %d pos %d: %s" % (stripe, pos, e), file=sys.stderr)
+            continue
+        dirty.add(dst)
+        db.execute("insert into moves (stripe, pos, dst, first_put) values (?,?,?,?)", (stripe, pos, dst, int(time.time())))
+        done += 1
+        nb += len(ct)
+        if done % 64 == 0:
+            for h in dirty:
+                flush_moves(db, rd.holder_io(h))
+            dirty.clear()
+    for h in dirty:
+        flush_moves(db, rd.holder_io(h))
+    db.commit()
+    print("%d stripes planned over %d sites: copied %d pieces (%d bytes), %d already in place, %d failed, %.1f s" % (
+        len(stripes), len(sites), done, nb, len(plan) - len(todo) if not a.limit else 0, failed, time.time() - t0))
+    sys.exit(1 if failed else 0)
+
+
 def cmd_check(a):
     """Challenge every copy that is waiting in `moves`; count passes and failures. A failure
     resets the pass count to zero."""
@@ -1420,6 +1577,9 @@ def cmd_info(a):
           "data atom bytes", q("select coalesce(sum(k),0) from stripes") * ATOM)
     print("stripes by scheme:", db.execute("select k, n, count(*) from stripes group by k, n order by k, n").fetchall())
     print("pieces by holder:", db.execute("select holder, site, count(*) from pieces group by holder, site").fetchall())
+    print("stripes breaking the placement rule (a site holds more than n - k pieces):", db.execute(
+        "select count(*) from (select stripe, site, count(*) c from pieces group by stripe, site) p "
+        "join stripes s using (stripe) where s.n > s.k and p.c > s.n - s.k").fetchone()[0])
     print("index.db bytes", os.path.getsize(os.path.join(a.out, "index.db")))
 
 
@@ -1456,6 +1616,7 @@ def main():
     p = sp.add_parser("stripe"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
     p.add_argument("--k", type=int, required=True); p.add_argument("--n", type=int, required=True)
     p.add_argument("--parity-dir"); p.add_argument("--parity-site")
+    p.add_argument("--prefix", action="append", help="only files whose relpath starts with this (repeatable)")
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
     p.add_argument("--allow-weak", action="store_true", help="allow a site to hold more than n - k pieces of a stripe")
     p.set_defaults(fn=cmd_stripe)
@@ -1468,6 +1629,9 @@ def main():
     p = sp.add_parser("move"); p.add_argument("--out", required=True); p.add_argument("--from", dest="src", required=True)
     p.add_argument("--to", dest="dst", required=True); p.add_argument("--limit", type=int, default=0)
     p.add_argument("--redo-failed", action="store_true"); p.set_defaults(fn=cmd_move)
+    p = sp.add_parser("place"); p.add_argument("--out", required=True); p.add_argument("--sites", required=True, help="comma-separated holder ids")
+    p.add_argument("--prefix", action="append"); p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--allow-weak", action="store_true"); p.set_defaults(fn=cmd_place)
     p = sp.add_parser("check"); p.add_argument("--out", required=True); p.add_argument("--sample", type=int, default=0)
     p.set_defaults(fn=cmd_check)
     p = sp.add_parser("finish"); p.add_argument("--out", required=True)

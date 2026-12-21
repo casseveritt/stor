@@ -305,6 +305,35 @@ existing store.
    The placement rule works on labels, so labels must name real failure
    domains. Not tested: anything over a real WAN or a flaky link, a partner
    that is offline for days, a hostile holder, and more than one owner.
+6e. **Choosing the scheme per part of the archive (2026-12-20).**
+   `stripe --prefix P` (repeatable) converts only the files under a path
+   prefix: it finds their atoms, pairs consecutive selected atoms into
+   `{k,k}` stripes (an odd one borrows an unselected neighbour, a free
+   upgrade, or else stays a lone replicated atom), and adds parity only to
+   the stripes the selection touches, never to other prefixes' stripes.
+   Importing the classes you know about in separate runs keeps their atoms
+   apart. `place --sites A,B,C,... [--prefix P]` spreads each stripe's
+   pieces over the sites in rotation (stripe `i`, position `p` to site
+   `(i + p) mod sites`), refuses a plan that puts more than `n - k` pieces
+   of a stripe at one site, and copies the pieces that are not already
+   there, to be challenged and finished like any move. `info` now reports
+   stripes that break the placement rule. Tested: converting one prefix of
+   a two-prefix store to {2,4} left the other untouched; raising it to
+   {2,5} with a third site; spreading {2,5} over five holders. With that
+   layout, all 10 ways of losing 2 sites and all 10 ways of losing 3 sites
+   still read every file, and all 5 ways of losing 4 sites fail, as
+   `n - k = 3` says. Directory holders now answer `check` with a full read
+   against the root. Not built: keeping a local copy as an uncounted cache
+   after `finish`, and changing `k` of an existing stripe.
+   **Importer speed (2026-12-20).** The importer was slowed by one
+   lookup per file against the source catalog, which has no indexes (424,551
+   rows, 68 ms a scan); that would have added about 5.8 hours over the whole
+   archive. It now reads the prefix's rows once. The same 839 MB import on
+   the Pi 5 (p.local) went from 41 s to 16 s with the source in cache
+   (52 MB/s); what is left is disk reads, BLAKE3 twice (the plaintext check
+   and the ciphertext root), AES, and fsync, all native code, with Python
+   itself under a second. Indexes the same atoms in the same order as before
+   (checked on files with several relpaths).
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.
