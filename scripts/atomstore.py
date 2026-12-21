@@ -24,15 +24,26 @@ Commands:
     mount    --out DIR --secret FILE MOUNTPOINT      (read-only FUSE, needs fusepy)
     verify   --out DIR --secret FILE [--sample N]
     stripe   --out DIR --secret FILE --k K --n N [--parity-dir D --parity-site S]
+    serve    --dir DIR                                 (a holder process; speaks frames on stdin/stdout)
+    addholder --out DIR --id ID [--site S] SPEC       (SPEC: a directory, or proc:COMMAND)
+    move     --out DIR --from H --to H2 [--limit N]    (copy pieces byte for byte; source stays)
+    check    --out DIR [--sample N]                    (challenge the copies, count passes)
+    finish   --out DIR --passes N --days D             (make the copy the home, delete the source)
     repair   --out DIR --secret FILE [--to HOLDER] [--dry-run]
     scrub    --out DIR --secret FILE [--sample N]
     info     --out DIR
 """
 import argparse
+import json
 import os
+import shlex
+import struct
+import subprocess
 import sqlite3
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # reciprocal_challenge, blake3_tree
 
 import blake3
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -61,10 +72,14 @@ create table if not exists pieces (
   salt BLOB NOT NULL, cipher INTEGER NOT NULL DEFAULT 1, holder, site TEXT,
   state INTEGER NOT NULL, checked INTEGER, PRIMARY KEY (stripe, pos));
 create table if not exists holders (
-  id TEXT PRIMARY KEY, path TEXT NOT NULL, site TEXT NOT NULL);
+  id TEXT PRIMARY KEY, path TEXT NOT NULL, site TEXT NOT NULL, pubkey TEXT);
 create table if not exists atom_map (
   holder TEXT NOT NULL, root TEXT NOT NULL, seg INTEGER NOT NULL, slot INTEGER NOT NULL,
   PRIMARY KEY (holder, root));
+create table if not exists moves (
+  stripe INTEGER NOT NULL, pos INTEGER NOT NULL, dst TEXT NOT NULL,
+  first_put INTEGER NOT NULL, passes INTEGER NOT NULL DEFAULT 0, fails INTEGER NOT NULL DEFAULT 0,
+  last_pass INTEGER, last_fail INTEGER, PRIMARY KEY (stripe, pos));
 create index if not exists relpaths_b3 on relpaths(b3sum);
 create index if not exists relpaths_rp on relpaths(relpath);
 """
@@ -109,8 +124,13 @@ def migrate(db):
             insert into atom_map_new select 'local', root, seg, slot from atom_map;
             drop table atom_map;
             alter table atom_map_new rename to atom_map;""")
-    db.execute("create table if not exists holders (id TEXT PRIMARY KEY, path TEXT NOT NULL, site TEXT NOT NULL)")
-    db.execute("insert or ignore into holders values ('local', '', 'local')")
+    db.execute("create table if not exists holders (id TEXT PRIMARY KEY, path TEXT NOT NULL, site TEXT NOT NULL, pubkey TEXT)")
+    if "pubkey" not in [r[1] for r in db.execute("pragma table_info(holders)")]:
+        db.execute("alter table holders add column pubkey TEXT")
+    db.execute("""create table if not exists moves (stripe INTEGER NOT NULL, pos INTEGER NOT NULL, dst TEXT NOT NULL,
+        first_put INTEGER NOT NULL, passes INTEGER NOT NULL DEFAULT 0, fails INTEGER NOT NULL DEFAULT 0,
+        last_pass INTEGER, last_fail INTEGER, PRIMARY KEY (stripe, pos))""")
+    db.execute("insert or ignore into holders (id, path, site) values ('local', '', 'local')")
     db.commit()
 
 
@@ -160,6 +180,177 @@ class Segments:
     def sync(self):
         for fd in self.fds.values():
             os.fsync(fd)
+
+
+class LocalHolder:
+    """A holder that is a directory of segment files on this machine. Its map from root
+    to (segment, slot) lives in the owner's index (atom_map)."""
+
+    remote = False
+
+    def __init__(self, db, hid, root_dir):
+        self.db, self.hid, self.dir = db, hid, root_dir
+        self.segs = Segments(root_dir)
+        self.nxt = None
+
+    def get(self, root):
+        loc = self.db.execute("select seg, slot from atom_map where holder=? and root=?", (self.hid, root)).fetchone()
+        if loc is None:
+            raise IOError("not stored at %s" % self.hid)
+        return self.segs.read(*loc)
+
+    def put(self, root, data):
+        if self.nxt is None:
+            os.makedirs(os.path.join(self.dir, "segments"), exist_ok=True)
+            self.nxt = next_free_slot(self.db, self.hid)
+        slot, self.nxt = self.nxt, self.nxt + 1
+        self.segs.write(slot, data)
+        self.db.execute("insert into atom_map values (?,?,?,?)", (self.hid, root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
+
+    def delete(self, root):
+        loc = self.db.execute("select seg, slot from atom_map where holder=? and root=?", (self.hid, root)).fetchone()
+        self.db.execute("delete from atom_map where holder=? and root=?", (self.hid, root))
+        if loc is not None:
+            try:
+                punch_hole(self.segs.fd(loc[0], False), loc[1] * ATOM, ATOM)
+            except OSError:
+                pass
+
+    def sync(self):
+        self.segs.sync()
+
+
+def send_frame(w, header, payload=b""):
+    h = json.dumps(dict(header, n=len(payload))).encode()
+    w.write(struct.pack(">I", len(h)) + h + payload)
+    w.flush()
+
+
+def read_exact(r, n):
+    buf = bytearray()
+    while len(buf) < n:
+        b = r.read(n - len(buf))
+        if not b:
+            raise IOError("connection closed mid-frame")
+        buf += b
+    return bytes(buf)
+
+
+def recv_frame(r):
+    b = r.read(4)
+    if not b:
+        return None, None
+    if len(b) < 4:
+        b += read_exact(r, 4 - len(b))
+    (hl,) = struct.unpack(">I", b)
+    if hl > 1 << 20:
+        raise IOError("frame header too large")
+    hdr = json.loads(read_exact(r, hl))
+    n = hdr.get("n", 0)
+    if n > 2 * ATOM:
+        raise IOError("frame payload too large")
+    return hdr, read_exact(r, n)
+
+
+PROTO = 1
+
+
+class RemoteHolder:
+    """A holder that is another process, reached over a pipe: a local subprocess, or ssh
+    to another machine. The wire protocol is the same either way. Failures raise IOError
+    so a down holder looks like a missing piece, and the stripe is read from the others."""
+
+    remote = True
+
+    def __init__(self, db, hid, spec, pubkey):
+        self.db, self.hid, self.spec, self.pubkey = db, hid, spec, pubkey
+        self.p = None
+        self.dead = None
+
+    def connect(self):
+        if self.dead:
+            raise IOError(self.dead)
+        if self.p and self.p.poll() is None:
+            return
+        try:
+            self.p = subprocess.Popen(shlex.split(self.spec[len("proc:"):]), stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=None)
+            hdr, _ = self._call("hello")
+        except (OSError, IOError, ValueError) as e:
+            self.dead = "holder %s unreachable: %s" % (self.hid, e)
+            raise IOError(self.dead)
+        if hdr.get("proto") != PROTO:
+            self.dead = "holder %s speaks protocol %s" % (self.hid, hdr.get("proto"))
+            raise IOError(self.dead)
+        if self.pubkey is None:
+            self.pubkey = hdr["pubkey"]  # trust on first use, then pinned
+            self.db.execute("update holders set pubkey=? where id=?", (self.pubkey, self.hid))
+        elif self.pubkey != hdr["pubkey"]:
+            self.dead = "holder %s presented a different key than the one pinned" % self.hid
+            raise IOError(self.dead)
+        self.info = hdr
+
+    def _call(self, op, payload=b"", **kw):
+        try:
+            send_frame(self.p.stdin, dict(kw, op=op), payload)
+            hdr, body = recv_frame(self.p.stdout)
+        except (OSError, ValueError) as e:
+            raise IOError("holder %s: %s" % (self.hid, e))
+        if hdr is None:
+            raise IOError("holder %s closed the connection" % self.hid)
+        if not hdr.get("ok"):
+            raise IOError("holder %s: %s" % (self.hid, hdr.get("err")))
+        return hdr, body
+
+    def call(self, op, payload=b"", **kw):
+        self.connect()
+        return self._call(op, payload, **kw)
+
+    def get(self, root):
+        return self.call("get", root=root)[1]
+
+    def put(self, root, data):
+        self.call("put", data, root=root)
+
+    def delete(self, root):
+        self.call("delete", root=root)
+
+    def has(self, roots):
+        return self.call("has", roots=list(roots))[0]["have"]
+
+    def stat(self):
+        return self.call("stat")[0]
+
+    def challenge(self, root, chunk=None):
+        """Challenge the holder on one random 1 KiB chunk; returns (ok, reason). Needs only
+        the root, which the owner already has."""
+        import reciprocal_challenge as rc, blake3_tree as bt
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if chunk is None:
+            chunk = int.from_bytes(os.urandom(4), "big") % bt.ATOM_CHUNKS
+        nonce = os.urandom(rc.NONCE_LEN)
+        try:
+            hdr, body = self.call("challenge", root=root, chunk=chunk, nonce=nonce.hex())
+        except IOError as e:
+            return False, str(e)
+        resp = {"root": bytes.fromhex(hdr["root"]), "chunk_index": hdr["chunk"], "n_chunks": hdr["n_chunks"],
+                "nonce": bytes.fromhex(hdr["nonce"]), "timestamp": hdr["timestamp"], "chunk_bytes": body,
+                "siblings": [bytes.fromhex(x) for x in hdr["siblings"]], "signature": bytes.fromhex(hdr["signature"])}
+        if hdr["chunk"] != chunk:
+            return False, "answered a different chunk"
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self.pubkey))
+        return rc.verify_response(resp, bytes.fromhex(root), nonce, key)
+
+    def sync(self):
+        pass  # the holder fsyncs before it acknowledges a put
+
+    def close(self):
+        if self.p and self.p.poll() is None:
+            try:
+                self.p.stdin.close()
+                self.p.wait(timeout=5)
+            except Exception:
+                self.p.kill()
 
 
 class Packer:
@@ -345,23 +536,25 @@ def stripe_for_atom(db, atom):
 
 
 class Reader:
-    def __init__(self, out, secret):
+    def __init__(self, out, secret, db=None):
         self.out = out
-        self.db = sqlite3.connect(os.path.join(out, "index.db"))
+        self.db = db or sqlite3.connect(os.path.join(out, "index.db"))
         migrate(self.db)
-        self.segs = Segments(out)  # the local holder, used by writers that borrow the reader
         self.holders = {}
         self.secret = secret
         self.cache = {}
         self.cache_max = 16
         self.degraded = 0
 
-    def holder_segs(self, holder):
+    def holder_io(self, holder):
         if holder not in self.holders:
-            r = self.db.execute("select path from holders where id=?", (holder,)).fetchone()
+            r = self.db.execute("select path, pubkey from holders where id=?", (holder,)).fetchone()
             if r is None:
                 raise IOError("unknown holder %r" % holder)
-            self.holders[holder] = Segments(self.out if r[0] == "" else r[0])
+            if r[0].startswith("proc:"):
+                self.holders[holder] = RemoteHolder(self.db, holder, r[0], r[1])
+            else:
+                self.holders[holder] = LocalHolder(self.db, holder, self.out if r[0] == "" else r[0])
         return self.holders[holder]
 
     def piece_plain(self, stripe, pos):
@@ -372,11 +565,8 @@ class Reader:
         if row is None:
             raise IOError("no piece %d/%d" % (stripe, pos))
         root, salt, cipher, holder = row
-        loc = self.db.execute("select seg, slot from atom_map where holder=? and root=?", (holder, root)).fetchone()
-        if loc is None:
-            raise IOError("piece %d/%d not stored at %s" % (stripe, pos, holder))
         try:
-            ct = self.holder_segs(holder).read(*loc)
+            ct = self.holder_io(holder).get(root)
         except OSError as e:
             raise IOError("piece %d/%d unreadable at %s: %s" % (stripe, pos, holder, e))
         if blake3.blake3(ct).hexdigest() != root:
@@ -747,12 +937,13 @@ def cmd_stripe(a):
     if parity == 0:
         return
     # register the parity holder
-    pdir = os.path.abspath(a.parity_dir)
-    os.makedirs(os.path.join(pdir, "segments"), exist_ok=True)
+    pdir = a.parity_dir if a.parity_dir.startswith("proc:") else os.path.abspath(a.parity_dir)
+    if not pdir.startswith("proc:"):
+        os.makedirs(os.path.join(pdir, "segments"), exist_ok=True)
     r = db.execute("select path, site from holders where id=?", (a.parity_site,)).fetchone()
     if r and (r[0] != pdir or r[1] != a.parity_site):
         sys.exit("holder %s already registered at %s" % (a.parity_site, r[0]))
-    db.execute("insert or ignore into holders values (?,?,?)", (a.parity_site, pdir, a.parity_site))
+    db.execute("insert or ignore into holders (id, path, site) values (?,?,?)", (a.parity_site, pdir, a.parity_site))
     db.commit()
     # placement check: no site may hold more than n - k pieces of a stripe
     stripes = db.execute("select stripe, first_atom, k, n from stripes where n < k + ? order by first_atom",
@@ -764,9 +955,8 @@ def cmd_stripe(a):
         if worst > parity and not a.allow_weak:
             sys.exit("placement: a site would hold %d pieces of stripe %d but only %d may be lost "
                      "(n - k = %d); use a larger n, more parity sites, or --allow-weak" % (worst, stripe, parity, parity))
-    rd = Reader(a.out, secret)
-    psegs = Segments(pdir)
-    slot = next_free_slot(db, a.parity_site)
+    rd = Reader(a.out, secret, db=db)
+    pio = rd.holder_io(a.parity_site)
     made = done = 0
     t0 = time.time()
     for stripe, first, sk, sn in stripes:
@@ -777,23 +967,259 @@ def cmd_stripe(a):
             salt = os.urandom(16)
             ct = crypt(a.cipher, derive_key(secret, salt), bytes(blk))
             root = blake3.blake3(ct).hexdigest()
-            psegs.write(slot, ct)
-            db.execute("insert into atom_map values (?,?,?,?)", (a.parity_site, root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
+            pio.put(root, ct)
             db.execute("insert into pieces values (?,?,?,?,?,?,?,1,?)",
                        (stripe, pos, root, salt, a.cipher, a.parity_site, a.parity_site, int(time.time())))
-            slot += 1
             made += 1
         db.execute("update stripes set n=? where stripe=?", (sk + parity, stripe))
         done += 1
         if done % 64 == 0:
-            psegs.sync()
+            pio.sync()
             db.commit()
         if done % 500 == 0:
             print("%d/%d stripes, %d parity pieces, %.0f s" % (done, len(stripes), made, time.time() - t0), file=sys.stderr)
-    psegs.sync()
+    pio.sync()
     db.commit()
     dt = time.time() - t0
     print("added %d parity pieces to %d stripes at holder %s in %.1f s" % (made, done, a.parity_site, dt))
+
+
+def punch_hole(fd, off, length):
+    """Give the space of one released slot back to the filesystem (Linux, ext4)."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
+        return libc.fallocate(fd, 3, off, length) == 0  # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+    except Exception:
+        return False
+
+
+def cmd_serve(a):
+    """A holder process: stores atoms by root and answers get, has, put, delete and
+    challenge over stdin/stdout. Run it directly, or as `ssh host ... serve --dir D`;
+    ssh then does the authenticating. It never sees a key or a plaintext byte."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization as ser
+    import reciprocal_challenge as rc, blake3_tree as bt
+    d = os.path.abspath(a.dir)
+    os.makedirs(os.path.join(d, "segments"), exist_ok=True)
+    kp = os.path.join(d, "holder.key")
+    if os.path.exists(kp):
+        key = Ed25519PrivateKey.from_private_bytes(open(kp, "rb").read())
+    else:
+        key = Ed25519PrivateKey.generate()
+        fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, key.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()))
+        os.close(fd)
+    pub = key.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw).hex()
+    db = sqlite3.connect(os.path.join(d, "holder.db"))
+    db.execute("create table if not exists atom_map (root TEXT PRIMARY KEY, seg INTEGER NOT NULL, slot INTEGER NOT NULL)")
+    db.commit()
+    segs = Segments(d)
+    r = db.execute("select max(seg * ? + slot) from atom_map", (SLOTS_PER_SEG,)).fetchone()[0]
+    nxt = 0 if r is None else r + 1
+    rin = sys.stdin.buffer
+    rout = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)  # anything printed by mistake goes to stderr, never into the frames
+    quota = a.quota_gb * 10**9 if a.quota_gb else None
+
+    def loc_of(root):
+        return db.execute("select seg, slot from atom_map where root=?", (root,)).fetchone()
+
+    while True:
+        hdr, body = recv_frame(rin)
+        if hdr is None:
+            break
+        op = hdr.get("op")
+        try:
+            out, payload = {"ok": True}, b""
+            if op == "hello":
+                out.update(proto=PROTO, pubkey=pub)
+            elif op == "stat":
+                n = db.execute("select count(*) from atom_map").fetchone()[0]
+                vs = os.statvfs(d)
+                out.update(count=n, bytes=n * ATOM, free=vs.f_bavail * vs.f_frsize)
+            elif op == "has":
+                out["have"] = [loc_of(x) is not None for x in hdr["roots"]]
+            elif op == "put":
+                root = hdr["root"]
+                if len(body) != ATOM:
+                    raise ValueError("an atom is exactly %d bytes" % ATOM)
+                if blake3.blake3(body).hexdigest() != root:
+                    raise ValueError("root mismatch: refusing to store what does not match its name")
+                if loc_of(root) is None:
+                    if quota is not None:
+                        n = db.execute("select count(*) from atom_map").fetchone()[0]
+                        if (n + 1) * ATOM > quota:
+                            raise ValueError("quota reached")
+                    segs.write(nxt, body)
+                    segs.sync()  # durable before we say yes
+                    db.execute("insert into atom_map values (?,?,?)", (root, nxt // SLOTS_PER_SEG, nxt % SLOTS_PER_SEG))
+                    db.commit()
+                    nxt += 1
+            elif op == "get":
+                loc = loc_of(hdr["root"])
+                if loc is None:
+                    raise KeyError("not stored")
+                payload = segs.read(*loc)
+            elif op == "delete":
+                loc = loc_of(hdr["root"])
+                if loc is not None:
+                    db.execute("delete from atom_map where root=?", (hdr["root"],))
+                    db.commit()
+                    punch_hole(segs.fd(loc[0], False), loc[1] * ATOM, ATOM)
+            elif op == "challenge":
+                loc = loc_of(hdr["root"])
+                if loc is None:
+                    raise KeyError("not stored")
+                data = segs.read(*loc)
+                nonce = bytes.fromhex(hdr["nonce"])
+                chunks = [data[i:i + bt.CHUNK_LEN] for i in range(0, len(data), bt.CHUNK_LEN)]
+                root = bt.subtree_cv(chunks, 0, is_root=True)
+                chunk_bytes, siblings = bt.chunk_proof(chunks, 0, hdr["chunk"])
+                ts = int(time.time())
+                sig = key.sign(rc._signed_message(root, hdr["chunk"], nonce, ts))
+                out.update(root=root.hex(), chunk=hdr["chunk"], n_chunks=len(chunks), nonce=hdr["nonce"], timestamp=ts,
+                           siblings=[x.hex() for x in siblings], signature=sig.hex())
+                payload = chunk_bytes
+            else:
+                raise ValueError("unknown op %r" % op)
+        except Exception as e:
+            out, payload = {"ok": False, "err": "%s: %s" % (type(e).__name__, e)}, b""
+        send_frame(rout, out, payload)
+
+
+def cmd_addholder(a):
+    """Register a holder. SPEC is a directory, or `proc:COMMAND` for a holder process."""
+    db = open_db(a.out)
+    spec = a.spec if a.spec.startswith("proc:") else os.path.abspath(a.spec)
+    r = db.execute("select path, site from holders where id=?", (a.id,)).fetchone()
+    if r and r[0] != spec:
+        sys.exit("holder %s is already registered at %s" % (a.id, r[0]))
+    db.execute("insert or ignore into holders (id, path, site) values (?,?,?)", (a.id, spec, a.site or a.id))
+    db.commit()
+    rd = Reader(a.out, None, db=db)
+    io = rd.holder_io(a.id)
+    if io.remote:
+        st = io.stat()
+        db.commit()
+        print("holder %s registered, key pinned %s..., holds %d atoms, %.1f GB free" % (a.id, io.pubkey[:16], st["count"], st["free"] / 1e9))
+        io.close()
+    else:
+        print("holder %s registered at %s" % (a.id, spec))
+
+
+def cmd_move(a):
+    """Copy pieces from one holder to another, byte for byte (same salt, same root), and
+    record each in `moves`. The source copy stays. `check` then challenges the new copy,
+    and `finish` deletes the source copy once it has passed enough times."""
+    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    rd = Reader(a.out, None, db=db)
+    for h in (a.src, a.dst):
+        if db.execute("select 1 from holders where id=?", (h,)).fetchone() is None:
+            sys.exit("unknown holder %r (see addholder)" % h)
+    src, dst = rd.holder_io(a.src), rd.holder_io(a.dst)
+    rows = db.execute("select stripe, pos, root from pieces where holder=? and (stripe, pos) not in "
+                      "(select stripe, pos from moves) order by stripe, pos", (a.src,)).fetchall()
+    if a.limit:
+        rows = rows[:a.limit]
+    done = failed = nb = 0
+    t0 = time.time()
+    for stripe, pos, root in rows:
+        try:
+            ct = src.get(root)
+            if blake3.blake3(ct).hexdigest() != root:
+                raise IOError("source copy fails its root")
+            dst.put(root, ct)
+        except IOError as e:
+            failed += 1
+            print("MOVE FAILED stripe %d pos %d: %s" % (stripe, pos, e), file=sys.stderr)
+            continue
+        db.execute("insert into moves (stripe, pos, dst, first_put) values (?,?,?,?)", (stripe, pos, a.dst, int(time.time())))
+        done += 1
+        nb += len(ct)
+        if done % 64 == 0:
+            db.commit()
+    db.commit()
+    dt = time.time() - t0
+    print("copied %d pieces (%d bytes) from %s to %s, %d failed, %.1f s (%.1f MB/s)" % (
+        done, nb, a.src, a.dst, failed, dt, nb / 1e6 / max(dt, 1e-9)))
+    sys.exit(1 if failed else 0)
+
+
+def cmd_check(a):
+    """Challenge every copy that is waiting in `moves`; count passes and failures. A failure
+    resets the pass count to zero."""
+    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    rd = Reader(a.out, None, db=db)
+    rows = db.execute("select m.stripe, m.pos, m.dst, p.root from moves m join pieces p using (stripe, pos) "
+                      "order by m.stripe, m.pos").fetchall()
+    if a.sample:
+        import random
+        rows = random.sample(rows, min(a.sample, len(rows)))
+    ok = bad = 0
+    t0 = time.time()
+    for stripe, pos, dst, root in rows:
+        good, why = rd.holder_io(dst).challenge(root)
+        now = int(time.time())
+        if good:
+            ok += 1
+            db.execute("update moves set passes=passes+1, last_pass=? where stripe=? and pos=?", (now, stripe, pos))
+        else:
+            bad += 1
+            db.execute("update moves set passes=0, fails=fails+1, last_fail=? where stripe=? and pos=?", (now, stripe, pos))
+            print("CHALLENGE FAILED stripe %d pos %d at %s: %s" % (stripe, pos, dst, why), file=sys.stderr)
+        if (ok + bad) % 64 == 0:
+            db.commit()
+    db.commit()
+    dist = db.execute("select passes, count(*) from moves group by passes order by passes").fetchall()
+    print("challenged %d copies: %d passed, %d failed, %.1f s; pass counts now %s" % (len(rows), ok, bad, time.time() - t0, dist))
+    sys.exit(1 if bad else 0)
+
+
+def cmd_finish(a):
+    """Make the new holder the piece's home and delete the source copy, for every move with
+    at least --passes passes and an age of at least --days. Refuses a move that would break
+    the placement rule."""
+    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    rd = Reader(a.out, None, db=db)
+    cutoff = int(time.time() - a.days * 86400)
+    rows = db.execute("select m.stripe, m.pos, m.dst, p.root, p.holder from moves m join pieces p using (stripe, pos) "
+                      "where m.passes >= ? and m.first_put <= ? order by m.stripe, m.pos", (a.passes, cutoff)).fetchall()
+    waiting = db.execute("select count(*) from moves").fetchone()[0] - len(rows)
+    done = refused = 0
+    for stripe, pos, dst, root, src in rows:
+        site = db.execute("select site from holders where id=?", (dst,)).fetchone()[0]
+        k, n = db.execute("select k, n from stripes where stripe=?", (stripe,)).fetchone()
+        counts = {}
+        for p2, st in db.execute("select pos, site from pieces where stripe=?", (stripe,)):
+            counts[site if p2 == pos else st] = counts.get(site if p2 == pos else st, 0) + 1
+        if max(counts.values()) > n - k and not a.allow_weak:
+            refused += 1
+            print("PLACEMENT refused for stripe %d pos %d: %s would hold %d pieces, only %d may be lost" % (
+                stripe, pos, site, counts[site], n - k), file=sys.stderr)
+            continue
+        good, why = rd.holder_io(dst).challenge(root)  # one last look before the source goes
+        if not good:
+            refused += 1
+            print("FINAL CHALLENGE FAILED stripe %d pos %d: %s" % (stripe, pos, why), file=sys.stderr)
+            continue
+        if a.dry_run:
+            done += 1
+            continue
+        db.execute("update pieces set holder=?, site=?, checked=? where stripe=? and pos=?", (dst, site, int(time.time()), stripe, pos))
+        db.execute("delete from moves where stripe=? and pos=?", (stripe, pos))
+        db.commit()  # the index points at the new home before the old copy goes
+        try:
+            rd.holder_io(src).delete(root)
+        except IOError as e:
+            print("source delete failed (harmless, a cleaner can reclaim it): %s" % e, file=sys.stderr)
+        db.commit()
+        done += 1
+    print("%s %d moves; %d refused, %d still waiting for more passes or age" % (
+        "would finish" if a.dry_run else "finished", done, refused, waiting))
+    sys.exit(1 if refused else 0)
 
 
 def cmd_repair(a):
@@ -802,20 +1228,18 @@ def cmd_repair(a):
     root) into a new slot. The index row changes only after the new piece is synced."""
     import zfec
     secret = load_secret(a.secret, False)
-    rd = Reader(a.out, secret)
-    db = rd.db
+    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    rd = Reader(a.out, secret, db=db)
     target = None
     if a.to:
         r = db.execute("select path, site from holders where id=?", (a.to,)).fetchone()
         if r is None:
             sys.exit("unknown holder %r (add it with `stripe` first)" % a.to)
         target = (a.to, r[1])
-        os.makedirs(os.path.join(a.out if r[0] == "" else r[0], "segments"), exist_ok=True)
     stripes = db.execute("select stripe, first_atom, k, n from stripes order by first_atom").fetchall()
     if a.sample:
         import random
         stripes = random.sample(stripes, min(a.sample, len(stripes)))
-    slots = {}
     touched = set()
     scanned = broken = fixed = lost = refused = 0
     t0 = time.time()
@@ -859,28 +1283,25 @@ def cmd_repair(a):
             cipher, holder, site = old
             if target:
                 holder, site = target
-            if holder not in slots:
-                slots[holder] = next_free_slot(db, holder)
-            path = db.execute("select path from holders where id=?", (holder,)).fetchone()[0]
-            os.makedirs(os.path.join(a.out if path == "" else path, "segments"), exist_ok=True)
-            segs = rd.holder_segs(holder)
             salt = os.urandom(16)
             ct = crypt(cipher, derive_key(secret, salt), blk)
             root = blake3.blake3(ct).hexdigest()
-            slot = slots[holder]
-            slots[holder] += 1
-            segs.write(slot, ct)
+            try:
+                rd.holder_io(holder).put(root, ct)
+            except IOError as e:
+                refused += 1
+                print("PUT FAILED stripe %d pos %d: %s" % (stripe, pos, e), file=sys.stderr)
+                continue
             touched.add(holder)
-            db.execute("insert into atom_map values (?,?,?,?)", (holder, root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
             db.execute("update pieces set root=?, salt=?, cipher=?, holder=?, site=?, state=1, checked=? where stripe=? and pos=?",
                        (root, salt, cipher, holder, site, int(time.time()), stripe, pos))
             fixed += 1
         if fixed and fixed % 64 < len(bad):
             for h in touched:
-                rd.holder_segs(h).sync()
+                rd.holder_io(h).sync()
             db.commit()
     for h in touched:
-        rd.holder_segs(h).sync()
+        rd.holder_io(h).sync()
     db.commit()
     print("%s %d stripes: %d bad pieces found, %d rebuilt, %d stripes lost, %d refused by placement, %.1f s" % (
         "dry run over" if a.dry_run else "repaired", scanned, broken, fixed, lost, refused, time.time() - t0))
@@ -970,6 +1391,17 @@ def main():
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
     p.add_argument("--allow-weak", action="store_true", help="allow a site to hold more than n - k pieces of a stripe")
     p.set_defaults(fn=cmd_stripe)
+    p = sp.add_parser("serve"); p.add_argument("--dir", required=True); p.add_argument("--quota-gb", type=float, default=0)
+    p.set_defaults(fn=cmd_serve)
+    p = sp.add_parser("addholder"); p.add_argument("--out", required=True); p.add_argument("--id", required=True)
+    p.add_argument("--site"); p.add_argument("spec"); p.set_defaults(fn=cmd_addholder)
+    p = sp.add_parser("move"); p.add_argument("--out", required=True); p.add_argument("--from", dest="src", required=True)
+    p.add_argument("--to", dest="dst", required=True); p.add_argument("--limit", type=int, default=0); p.set_defaults(fn=cmd_move)
+    p = sp.add_parser("check"); p.add_argument("--out", required=True); p.add_argument("--sample", type=int, default=0)
+    p.set_defaults(fn=cmd_check)
+    p = sp.add_parser("finish"); p.add_argument("--out", required=True)
+    p.add_argument("--passes", type=int, required=True); p.add_argument("--days", type=float, required=True)
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--allow-weak", action="store_true"); p.set_defaults(fn=cmd_finish)
     p = sp.add_parser("repair"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
     p.add_argument("--to", help="re-home rebuilt pieces at this holder instead of their old one")
     p.add_argument("--dry-run", action="store_true"); p.add_argument("--sample", type=int, default=0)

@@ -101,10 +101,19 @@ create table stripes (
   n          INTEGER NOT NULL
 );
 
-create table holders (             -- prototype: where each holder's segment files are
-  id    TEXT PRIMARY KEY,
-  path  TEXT NOT NULL,             -- directory with segments/; '' means the store directory itself
-  site  TEXT NOT NULL
+create table holders (             -- prototype: where each holder's pieces live
+  id     TEXT PRIMARY KEY,
+  path   TEXT NOT NULL,            -- a directory with segments/ ('' = the store directory itself), or proc:COMMAND
+  site   TEXT NOT NULL,
+  pubkey TEXT                      -- a process holder's key, pinned on first use
+);
+
+create table moves (               -- copies waiting to become a piece's home
+  stripe INTEGER NOT NULL, pos INTEGER NOT NULL,
+  dst TEXT NOT NULL,               -- the holder receiving the copy
+  first_put INTEGER NOT NULL, passes INTEGER NOT NULL DEFAULT 0, fails INTEGER NOT NULL DEFAULT 0,
+  last_pass INTEGER, last_fail INTEGER,
+  PRIMARY KEY (stripe, pos)
 );
 
 create table atom_map (            -- local, rebuildable: where a stored piece lives at a holder
@@ -279,16 +288,12 @@ Opening an index made before this change adds the `holder` column to
 
 ## Open points
 
-- Staging holders (proposed, not decided). A local directory holds pieces
-  that are waiting to move to a remote holder. The move copies the piece
-  byte for byte (same salt and root), challenges it at the remote, and
+- Staging holders (built as a prototype, see `holder-protocol.md`). Pieces
+  move to a remote holder as byte-for-byte copies; a `moves` table records
+  the target holder, pass count and first and last pass times, and `finish`
   deletes the local copy only after a node-chosen number of passes over a
-  minimum time. This needs a second location per piece during the move
-  (a `moves` table with target holder, pass count and first and last pass
-  times, or a `staged` state) and a pass count, since `checked` holds only
-  the last time. Only the remote holder counts toward placement while
-  staged.
-
+  minimum time. The remaining question is whether the pass policy needs to be
+  recorded in the index or only held by the node.
 - Whether `holder` should name the partner's public key, a local store, or
   both with a separate address cache.
 - Whether `pieces` needs a `bond` reference for accounting, or whether the

@@ -257,6 +257,27 @@ existing store.
    simulated: directories moved or deleted, bytes flipped, a killed
    process, and both holders on one drive. Real disks, a network and an
    uncooperative partner are untested.
+6c. **Holder process, moves and challenges (2026-12-20, prototype).**
+   `atomstore.py serve` is a holder as a separate process; `addholder`
+   registers one (a directory or `proc:COMMAND`, key pinned on first use);
+   `move`, `check` and `finish` copy pieces to it, count challenge passes and
+   delete the source copy. See `holder-protocol.md`. Tested with the holder
+   as a local subprocess: wrong-root and wrong-size puts refused, idempotent
+   puts, delete releases the space (hole punching), a changed key refused, a
+   missing holder command degrades to reads from the other pieces, bit rot
+   detected by a challenge. Not yet run on another machine.
+   **For the stor session:** the pure-Python proof code takes about 2.4 s per
+   challenge (1.3 s per MiB just to hash), so checking 3,510 pieces takes over
+   two hours and a Pi would be several times slower. Wanted: a fast way to
+   produce the sibling path for a 1 MiB atom on the holder, either native
+   code for the chunk chaining values or the chaining values computed once
+   at `put` and kept next to the atom (about 32 KiB per atom), as
+   `sparse-verification.md` already suggests for the server. The interface
+   used is `blake3_tree.chunk_proof` and `subtree_cv`; the holder calls them
+   in `cmd_serve` and `reciprocal_challenge.verify_response` checks the
+   result. Whether a challenge should also check the whole atom's root
+   occasionally, since an honest holder that re-hashes catches damage
+   anywhere but a caching one does not, is a question for that session too.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.
