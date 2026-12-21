@@ -177,8 +177,13 @@ existing store.
    read back with 0 bad. Cold random reads were no different (about 38 ms
    mean for both, within run-to-run noise), so on a hard disk it does not
    speed reads; it is there for page-aligned FUSE and `sendfile` reads and
-   for tidy ranges. The alignment cost on the whole catalog, with its many
-   tiny files, is not measured. Still to do: that measurement.
+   for tidy ranges. Whole-catalog cost, simulated from the p.local catalog's sizes
+   (304,969 files, 1,952 GB, tight packing, files in relpath order): no
+   alignment 1,861,582 atoms (the perfect figure); 16 B +0.000%; 512 B
+   +0.004%; 1 KiB +0.008% (147 MB of padding); 4 KiB +0.037% (728 MB);
+   64 KiB +0.69% (13.5 GB). So 4 KiB costs about a third of a thousandth of
+   the space even with 91,676 files under 4 KiB, and alignment is not a
+   space question below about 4 KiB.
    **Resume tested (2026-12-20)** on the same directory, with real SIGKILLs of the
    importer: one crash, and then two crashes in a row followed by a finishing
    run. Each resumed import skipped the files already committed and
