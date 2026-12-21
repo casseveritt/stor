@@ -377,8 +377,9 @@ existing store.
    Still plain: a holder's `holder.db` (roots and slots only, no names), and
    the index inside any copy made before conversion. The index still needs an
    off-site backup (encrypted snapshot stored on the holders); not built.
-6h. **Full import, first run (2026-12-21).** Started 02:46 on p.local with 3
-   threads, 1.95 TB catalog into `~/atoms-full` (index on the NVMe, segments
+6h. **Full import, first run (2026-12-21).** (The store is named DRISS, Distributed Redundant
+   Inexpensive Storage System; it was `atoms-full` while it was built.) Started 02:46 on p.local with 3
+   threads, 1.95 TB catalog into `~/driss` (index on the NVMe, segments
    on `/stor0`). Rate 32 to 63 MB/s, limited by the one disk (31% iowait, CPU
    59% idle): about 40 MB/s on the small files at the start, 60 MB/s on the
    big ones. It died after 5 h 16 min at 1,018 GB with `sqlite3.OperationalError:
