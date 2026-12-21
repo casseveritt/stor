@@ -35,13 +35,17 @@ Commands:
     info     --out DIR
 """
 import argparse
+import collections
+import concurrent.futures
 import json
 import os
+import queue
 import shlex
 import struct
 import subprocess
 import sqlite3
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # reciprocal_challenge, blake3_tree
@@ -160,13 +164,18 @@ class Segments:
     def __init__(self, out):
         self.dir = os.path.join(out, "segments")
         self.fds = {}
+        self.lock = threading.Lock()
 
     def fd(self, seg, create):
-        if seg not in self.fds:
-            p = os.path.join(self.dir, "seg-%05d.dat" % seg)
-            flags = os.O_RDWR | (os.O_CREAT if create else 0)
-            self.fds[seg] = os.open(p, flags, 0o644)
-        return self.fds[seg]
+        fd = self.fds.get(seg)
+        if fd is None:
+            with self.lock:
+                if seg not in self.fds:
+                    p = os.path.join(self.dir, "seg-%05d.dat" % seg)
+                    flags = os.O_RDWR | (os.O_CREAT if create else 0)
+                    self.fds[seg] = os.open(p, flags, 0o644)
+                fd = self.fds[seg]
+        return fd
 
     def write(self, slot, data):
         seg, s = divmod(slot, SLOTS_PER_SEG)
@@ -384,12 +393,80 @@ class RemoteHolder:
                 self.p.kill()
 
 
+def read_checked(path, size, b3):
+    """Read a file of at most one atom and check it against its size and BLAKE3 hash."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) != size:
+        raise IOError("size mismatch for %s" % path)
+    if blake3.blake3(data).hexdigest() != b3:
+        raise IOError("hash mismatch for %s" % path)
+    return data
+
+
+def read_blocks(path, block=ATOM):
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(block)
+            if not chunk:
+                return
+            yield chunk
+
+
+class ReadAhead:
+    """Reads a big file in 1 MiB blocks in a thread, a few blocks ahead of the consumer."""
+
+    def __init__(self, path, depth=4):
+        self.q = queue.Queue(depth)
+        self.stop = False
+        self.t = threading.Thread(target=self.run, args=(path,), daemon=True)
+        self.t.start()
+
+    def put(self, item):
+        while not self.stop:
+            try:
+                self.q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def run(self, path):
+        try:
+            for chunk in read_blocks(path):
+                if not self.put(chunk):
+                    return
+            self.put(None)
+        except BaseException as e:  # handed to the consumer
+            self.put(e)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        item = self.q.get()
+        if item is None:
+            raise StopIteration
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self):
+        self.stop = True
+        self.t.join(timeout=5)
+
+
 class Packer:
     """Streams file data into atoms. Large files start on an atom boundary.
     A file's rows are written to the index only once all its atoms are sealed."""
 
-    def __init__(self, db, segs, secret, cipher, stats, straddle=False, tight=False, align=4096):
+    def __init__(self, db, segs, secret, cipher, stats, straddle=False, tight=False, align=4096, threads=0):
         self.align = align
+        self.threads = threads
+        self.pool = concurrent.futures.ThreadPoolExecutor(threads) if threads else None
+        self.inflight = collections.deque()  # (atom_id, slot, salt, future) in atom order
+        self.max_inflight = max(2 * threads, 1)
+        self.commit_every = 128 if threads else 64
         self.straddle = straddle
         self.tight = tight
         self.db, self.segs, self.secret, self.cipher, self.stats = db, segs, secret, cipher, stats
@@ -400,34 +477,57 @@ class Packer:
         self.pending = []  # (last_atom, b3, size, extents, relpath_rows)
         self.since_commit = 0
 
+    def _encrypt_write(self, data, salt, slot):
+        """The independent part of sealing one atom, safe to run in a worker thread: encrypt under
+        the atom's own key, name it by the root of its ciphertext, write it into its slot."""
+        ct = crypt(self.cipher, derive_key(self.secret, salt), data)
+        root = blake3.blake3(ct).hexdigest()
+        self.segs.write(slot, ct)
+        return root
+
     def _seal(self):
         atom_id = self.next_atom
         used = len(self.buf)
         self.stats["pad"] += ATOM - used
         data = bytes(self.buf) + bytes(ATOM - used)
         salt = os.urandom(16)
-        ct = crypt(self.cipher, derive_key(self.secret, salt), data)
-        root = blake3.blake3(ct).hexdigest()
         slot = self.next_slot
-        self.segs.write(slot, ct)
-        self.db.execute("insert into atom_map values ('local',?,?,?)", (root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
-        self.db.execute("insert into stripes values (?,?,1,1)", (atom_id, atom_id))
-        self.db.execute("insert into pieces values (?,0,?,?,?,?,?,1,?)",
-                        (atom_id, root, salt, self.cipher, "local", "local", int(time.time())))
+        if self.pool:
+            fut = self.pool.submit(self._encrypt_write, data, salt, slot)
+        else:
+            fut = concurrent.futures.Future()
+            fut.set_result(self._encrypt_write(data, salt, slot))
+        self.inflight.append((atom_id, slot, salt, fut))
         self.next_atom += 1
         self.next_slot += 1
         self.buf = bytearray()
         self.stats["atoms"] += 1
-        keep = []
-        for p in self.pending:
-            if p[0] <= atom_id:
-                self._insert_file(p)
-            else:
-                keep.append(p)
-        self.pending = keep
-        self.since_commit += 1
-        if self.since_commit >= 64:
+        self._drain(self.max_inflight)
+
+    def _drain(self, limit):
+        self._record(limit)
+        if self.since_commit >= self.commit_every:
             self.commit()
+
+    def _record(self, limit):
+        """Record sealed atoms in the index, in atom order: those already done, and, while more
+        than `limit` are in flight, wait for the oldest. A file's rows go in only after the last
+        atom it touches is recorded."""
+        while self.inflight and (len(self.inflight) > limit or self.inflight[0][3].done()):
+            atom_id, slot, salt, fut = self.inflight.popleft()
+            root = fut.result()
+            self.db.execute("insert into atom_map values ('local',?,?,?)", (root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
+            self.db.execute("insert into stripes values (?,?,1,1)", (atom_id, atom_id))
+            self.db.execute("insert into pieces values (?,0,?,?,?,?,?,1,?)",
+                            (atom_id, root, salt, self.cipher, "local", "local", int(time.time())))
+            keep = []
+            for p in self.pending:
+                if p[0] <= atom_id:
+                    self._insert_file(p)
+                else:
+                    keep.append(p)
+            self.pending = keep
+            self.since_commit += 1
 
     def _insert_file(self, p):
         _, b3, size, extents, rps = p
@@ -440,7 +540,8 @@ class Packer:
         self.stats["bytes"] += size
 
     def commit(self):
-        self.segs.sync()
+        self._record(0)  # every atom submitted so far is written and recorded...
+        self.segs.sync()  # ...and durable before the index says it exists
         self.db.commit()
         self.since_commit = 0
 
@@ -454,18 +555,14 @@ class Packer:
             self.buf += bytes(pad)
             self.stats["align_pad"] += pad
 
-    def add_file(self, b3, size, path, relpaths):
+    def add_file(self, b3, size, path, relpaths, fut=None):
+        """`fut`, if given, is a future for (data) of a file of at most one atom, already read and
+        checked against its hash and size by a reader thread (it raises IOError if not)."""
         h = blake3.blake3()
         if size:
             self._align_start()
         if size <= ATOM:
-            with open(path, "rb") as f:
-                data = f.read()
-            if len(data) != size:
-                raise IOError("size mismatch for %s" % path)
-            h.update(data)
-            if h.hexdigest() != b3:
-                raise IOError("hash mismatch for %s" % path)
+            data = fut.result() if fut is not None else read_checked(path, size, b3)
             if self.straddle and size:
                 atom, off = self.next_atom, len(self.buf)
                 last = atom + (off + size - 1) // ATOM
@@ -493,31 +590,41 @@ class Packer:
             self._seal()
         start_atom, start_off = self.next_atom, len(self.buf)
         total = 0
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(ATOM - len(self.buf))
-                if not chunk:
-                    break
+        ra = ReadAhead(path) if self.threads else None
+        try:
+            for chunk in (ra if ra else read_blocks(path)):
                 h.update(chunk)
                 total += len(chunk)
-                self.buf += chunk
-                if len(self.buf) == ATOM:
-                    self._seal()
+                view = memoryview(chunk)
+                while len(view):
+                    take = min(ATOM - len(self.buf), len(view))
+                    self.buf += view[:take]
+                    view = view[take:]
+                    if len(self.buf) == ATOM:
+                        self._seal()
+        finally:
+            if ra:
+                ra.close()
         if total != size or h.hexdigest() != b3:
             raise IOError("hash or size mismatch for %s (orphan atoms left)" % path)
         entry = (self.next_atom, b3, size, [(start_atom, start_off, size)], relpaths)
         if self.buf:
             self.pending.append(entry)  # tail shares the open atom
         else:
-            self._insert_file(entry)  # every atom of the file is already sealed
+            # every atom of the file is already submitted; its rows go in when the last is recorded
+            self.pending.append((self.next_atom - 1,) + entry[1:])
+            self._drain(self.max_inflight)
 
     def finish(self):
         if self.buf:
             self._seal()
+        self._record(0)
         for p in self.pending:
             self._insert_file(p)
         self.pending = []
         self.commit()
+        if self.pool:
+            self.pool.shutdown()
 
 
 def cmd_import(a):
@@ -541,21 +648,38 @@ def cmd_import(a):
     rows = [(b3, sizes[b3], None) for b3 in order]
     done = {r[0] for r in db.execute("select b3sum from files")}
     stats = dict(atoms=0, files=0, bytes=0, pad=0, align_pad=0, skipped=0, errors=0)
-    pk = Packer(db, segs, secret, a.cipher, stats, a.pack != "aligned", a.pack == "tight", a.align)
+    pk = Packer(db, segs, secret, a.cipher, stats, a.pack != "aligned", a.pack == "tight", a.align, threads=a.threads)
+    todo = [r for r in rows if r[0] not in done]
+    stats["skipped"] = len(rows) - len(todo)
+    readers = concurrent.futures.ThreadPoolExecutor(max(1, a.threads)) if a.threads else None
+    window = collections.deque()  # files being read ahead: (b3, size, path, future or None)
+    window_bytes = 0
+    nxt = 0
     t0 = time.time()
-    for n, (b3, size, _) in enumerate(rows):
-        if b3 in done:
-            stats["skipped"] += 1
-            continue
-        rps = rps_by[b3]
-        path = os.path.join(a.files, b3[:2], b3)
+    for n in range(len(todo)):
+        # keep a few small files read and checked ahead of the packer (about 8 MiB, at most 8 files)
+        while readers and nxt < len(todo) and len(window) < 8 and window_bytes < 8 * ATOM:
+            b3, size, _ = todo[nxt]
+            path = os.path.join(a.files, b3[:2], b3)
+            fut = readers.submit(read_checked, path, size, b3) if size <= ATOM else None
+            window.append((b3, size, path, fut))
+            window_bytes += size if fut else 0
+            nxt += 1
+        if readers:
+            b3, size, path, fut = window.popleft()
+            window_bytes -= size if fut else 0
+        else:
+            b3, size, _ = todo[n]
+            path, fut = os.path.join(a.files, b3[:2], b3), None
         try:
-            pk.add_file(b3, size, path, rps)
+            pk.add_file(b3, size, path, rps_by[b3], fut)
         except (IOError, OSError) as e:
             stats["errors"] += 1
             print("ERROR", e, file=sys.stderr)
         if n % 500 == 0:
-            print("%d/%d files, %d atoms, %.0f s" % (n, len(rows), stats["atoms"], time.time() - t0), file=sys.stderr)
+            print("%d/%d files, %d atoms, %.0f s" % (n, len(todo), stats["atoms"], time.time() - t0), file=sys.stderr)
+    if readers:
+        readers.shutdown()
     pk.finish()
     dt = time.time() - t0
     atoms = stats["atoms"]
@@ -1593,6 +1717,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--secret", required=True)
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
+    p.add_argument("--threads", type=int, default=3, help="worker threads for reading ahead and sealing; 0 runs everything in one thread")
     p.add_argument("--align", type=int, default=4096,
                    help="start every file on a multiple of this many bytes within its atom (power of two, default 4096)")
     p.add_argument("--pack", choices=["tight", "straddle", "aligned"], default="tight",

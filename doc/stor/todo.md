@@ -334,6 +334,32 @@ existing store.
    and the ciphertext root), AES, and fsync, all native code, with Python
    itself under a second. Indexes the same atoms in the same order as before
    (checked on files with several relpaths).
+6f. **Threaded importer (2026-12-20).** `import --threads N` (default 3; 0 is
+   the old single-threaded path). A reader pool reads and hash-checks the next
+   few small files while the packer works; big files are read ahead in a
+   thread; sealing (encrypt, root hash, write) runs in a worker pool, and the
+   main thread keeps the layout and all SQLite work in atom order, so a file
+   is still recorded only after its last atom is, and a commit still waits
+   for an fsync (every 128 atoms with threads). The layout is identical to
+   the single-threaded one: same extents, relpaths, files, stripes and slots
+   for 0, 1, 3 and 6 threads and for tight, straddle and aligned packing; bad
+   and missing source files are counted as errors the same way. On the Pi 5
+   (p.local), 839 MB with the source in cache: 11.6 s with 0 threads, 6.0 s
+   with 3 (72 to 139 MB/s); 4 threads were slower (7.1 s) on 4 cores. With a
+   cold cache every thread count gave about 20 MB/s on that subset, because
+   of the disk. Crash tests with real SIGKILLs (22 s, then 14 s, then a
+   finishing run): 325 files and 129 atoms committed, then 386 files and 516
+   atoms, then the last 137 files; 523 files in 804 atoms against 802 clean,
+   0 bad on verify, contiguous ids and slots, no duplicate roots, no extent
+   pointing at a missing atom.
+   **Finding: the Seagate on p.local runs at USB 2.0 speed.** Raw reads of
+   the device and of the encrypted layer are 36.5 MB/s at the start, middle
+   and end of the disk, and a cold sequential read of the 18.8 GB source file
+   is also 36 MB/s. `lsusb -t` shows the disk at 480 Mbit/s behind a VIA Labs
+   USB 2.0 hub on the Pi's USB 2.0 root hub, while the Pi 5's USB 3 root hubs
+   (5000 Mbit/s) have nothing on them. At 36 MB/s, reading 1.95 TB for the
+   conversion takes about 15 hours however fast the code is; on a USB 3 port
+   the disk itself should manage several times that.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.
