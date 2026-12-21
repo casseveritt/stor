@@ -377,6 +377,20 @@ existing store.
    Still plain: a holder's `holder.db` (roots and slots only, no names), and
    the index inside any copy made before conversion. The index still needs an
    off-site backup (encrypted snapshot stored on the holders); not built.
+6h. **Full import, first run (2026-12-21).** Started 02:46 on p.local with 3
+   threads, 1.95 TB catalog into `~/atoms-full` (index on the NVMe, segments
+   on `/stor0`). Rate 32 to 63 MB/s, limited by the one disk (31% iowait, CPU
+   59% idle): about 40 MB/s on the small files at the start, 60 MB/s on the
+   big ones. It died after 5 h 16 min at 1,018 GB with `sqlite3.OperationalError:
+   unable to open database file`: `Segments` kept one descriptor open per 1 GiB
+   segment, never closed, and ran into the 1,024 limit at segment 1,018, so
+   SQLite could not open its journal. A 2 TB store has about 2,000 segments, so
+   any run past 1 TB hit this. Fixed: only the 32 most recently used segments
+   stay open, all access is under a lock, and a segment with unsynced writes
+   is fsynced before it is closed. Tested over 463 segments (36 descriptors
+   held), threaded writes, and layout identity with the single-threaded
+   importer. The import was resumed from its last commit; the 1,018 GB already
+   written was kept.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.

@@ -210,35 +210,58 @@ def next_free_slot(db, holder):
 
 
 class Segments:
+    """Slots of 1 MiB in 1 GiB segment files. Only the most recently used MAX_OPEN files are
+    held open (a 2 TB store has 2,000 segments, more than the usual 1,024 descriptor limit); a
+    segment with unsynced writes is fsynced before it is closed, so sync() still covers it."""
+
+    MAX_OPEN = 32
+
     def __init__(self, out):
         self.dir = os.path.join(out, "segments")
-        self.fds = {}
+        self.fds = collections.OrderedDict()  # seg -> fd, least recently used first
+        self.dirty = set()
         self.lock = threading.Lock()
 
-    def fd(self, seg, create):
+    def _fd(self, seg, create):  # call with the lock held
         fd = self.fds.get(seg)
-        if fd is None:
-            with self.lock:
-                if seg not in self.fds:
-                    p = os.path.join(self.dir, "seg-%05d.dat" % seg)
-                    flags = os.O_RDWR | (os.O_CREAT if create else 0)
-                    self.fds[seg] = os.open(p, flags, 0o644)
-                fd = self.fds[seg]
+        if fd is not None:
+            self.fds.move_to_end(seg)
+            return fd
+        p = os.path.join(self.dir, "seg-%05d.dat" % seg)
+        fd = os.open(p, os.O_RDWR | (os.O_CREAT if create else 0), 0o644)
+        self.fds[seg] = fd
+        while len(self.fds) > self.MAX_OPEN:
+            old, ofd = self.fds.popitem(last=False)
+            if old in self.dirty:
+                os.fsync(ofd)
+                self.dirty.discard(old)
+            os.close(ofd)
         return fd
 
     def write(self, slot, data):
         seg, s = divmod(slot, SLOTS_PER_SEG)
-        os.pwrite(self.fd(seg, True), data, s * ATOM)
+        with self.lock:
+            os.pwrite(self._fd(seg, True), data, s * ATOM)
+            self.dirty.add(seg)
 
     def read(self, seg, s):
-        data = os.pread(self.fd(seg, False), ATOM, s * ATOM)
+        with self.lock:
+            data = os.pread(self._fd(seg, False), ATOM, s * ATOM)
         if len(data) != ATOM:
             raise IOError("short read at segment %d slot %d" % (seg, s))
         return data
 
+    def punch(self, seg, s):
+        with self.lock:
+            punch_hole(self._fd(seg, False), s * ATOM, ATOM)
+            self.dirty.add(seg)
+
     def sync(self):
-        for fd in self.fds.values():
-            os.fsync(fd)
+        with self.lock:
+            for seg in list(self.dirty):
+                if seg in self.fds:
+                    os.fsync(self.fds[seg])
+                self.dirty.discard(seg)
 
 
 class LocalHolder:
@@ -271,7 +294,7 @@ class LocalHolder:
         self.db.execute("delete from atom_map where holder=? and root=?", (self.hid, root))
         if loc is not None:
             try:
-                punch_hole(self.segs.fd(loc[0], False), loc[1] * ATOM, ATOM)
+                self.segs.punch(loc[0], loc[1])
             except OSError:
                 pass
 
@@ -1365,7 +1388,7 @@ def cmd_serve(a):
                 if loc is not None:
                     db.execute("delete from atom_map where root=?", (hdr["root"],))
                     db.commit()
-                    punch_hole(segs.fd(loc[0], False), loc[1] * ATOM, ATOM)
+                    segs.punch(loc[0], loc[1])
             elif op == "challenge":
                 loc = loc_of(hdr["root"])
                 if loc is None:
