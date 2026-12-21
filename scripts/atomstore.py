@@ -261,7 +261,7 @@ def cmd_import(a):
         "where substr(relpath,1,?)=? group by b3sum order by m", (len(prefix), prefix)).fetchall()
     done = {r[0] for r in db.execute("select b3sum from files")}
     stats = dict(atoms=0, files=0, bytes=0, pad=0, skipped=0, errors=0)
-    pk = Packer(db, segs, secret, a.cipher, stats, a.straddle or a.tight, a.tight)
+    pk = Packer(db, segs, secret, a.cipher, stats, a.pack != "aligned", a.pack == "tight")
     t0 = time.time()
     for n, (b3, size, _) in enumerate(rows):
         if b3 in done:
@@ -389,6 +389,49 @@ def cmd_verify(a):
     sys.exit(1 if bad else 0)
 
 
+def drop_cache(out):
+    d = os.path.join(out, "segments")
+    for name in os.listdir(d):
+        fd = os.open(os.path.join(d, name), os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+
+
+def cmd_bench(a):
+    import random
+    import statistics
+    secret = load_secret(a.secret, False)
+    rng = random.Random(a.seed)
+    # pick the same files (by b3sum) for every store
+    common = None
+    for out in a.out:
+        db = sqlite3.connect(os.path.join(out, "index.db"))
+        s = {r[0] for r in db.execute("select b3sum from files where size > 0 and size <= ?", (a.max_size,))}
+        common = s if common is None else common & s
+    picks = rng.sample(sorted(common), min(a.n, len(common)))
+    for out in a.out:
+        rd = Reader(out, secret)
+        spans = {b: (lambda e: len({e[0] + (e[1] + e[2] - 1) // ATOM}) and (e[1] + e[2] - 1) // ATOM + 1)(
+            rd.db.execute("select atom, offset, len from extents where b3sum=? order by seq", (b,)).fetchone())
+            for b in picks}
+        drop_cache(out)
+        times = {1: [], 2: []}
+        for b in picks:
+            rd.cache = (None, None)
+            t = time.perf_counter()
+            for _ in rd.read_file(b):
+                pass
+            times[spans[b]].append((time.perf_counter() - t) * 1000)
+        print(out)
+        for k in (1, 2):
+            v = sorted(times[k])
+            if v:
+                print("  %d-atom files: n=%d  mean %.1f ms  median %.1f ms  p95 %.1f ms" % (
+                    k, len(v), statistics.mean(v), v[len(v) // 2], v[int(len(v) * 0.95) - 1]))
+        allv = [x for k in times for x in times[k]]
+        print("  all: mean %.1f ms over %d files" % (statistics.mean(allv), len(allv)))
+
+
 def cmd_info(a):
     db = sqlite3.connect(os.path.join(a.out, "index.db"))
     q = lambda s: db.execute(s).fetchone()[0]
@@ -409,8 +452,10 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--secret", required=True)
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
-    p.add_argument("--straddle", action="store_true", help="let files of 1 MiB or less span two atoms")
-    p.add_argument("--tight", action="store_true", help="also let files over 1 MiB start mid-atom (implies --straddle)")
+    p.add_argument("--pack", choices=["tight", "straddle", "aligned"], default="tight",
+                   help="tight (default): files may start and span anywhere, no padding; "
+                        "straddle: only files of 1 MiB or less may span atoms; "
+                        "aligned: no file spans an atom boundary it need not, large files start aligned")
     p.set_defaults(fn=cmd_import)
     p = sp.add_parser("ls"); p.add_argument("--out", required=True); p.add_argument("prefix", nargs="?")
     p.set_defaults(fn=cmd_ls)
@@ -420,6 +465,9 @@ def main():
     p.add_argument("relpath"); p.add_argument("dest"); p.set_defaults(fn=cmd_get)
     p = sp.add_parser("verify"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
     p.add_argument("--sample", type=int, default=0); p.set_defaults(fn=cmd_verify)
+    p = sp.add_parser("bench"); p.add_argument("--out", required=True, nargs="+"); p.add_argument("--secret", required=True)
+    p.add_argument("--n", type=int, default=300); p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--max-size", type=int, default=ATOM); p.set_defaults(fn=cmd_bench)
     p = sp.add_parser("info"); p.add_argument("--out", required=True); p.set_defaults(fn=cmd_info)
     a = ap.parse_args()
     a.fn(a)

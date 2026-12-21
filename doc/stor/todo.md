@@ -163,9 +163,18 @@ existing store.
    small files. Cost of tight packing: 329 of 1,161 small files (28%) span two
    atoms, so reading one takes two atom reads; large files no longer start on a
    boundary. Read-back speeds (68, 33, 30 MB/s) are not comparable, since the
-   first ran with a warm page cache. Still to do: measure the extra read cost
-   of spanning with a cold cache; test resuming an interrupted import on a
-   real store. The original text follows.
+   first ran with a warm page cache. Cold-cache random reads of 300
+   small files (cache dropped per store, single reader, Seagate HDD):
+   default 34 ms mean; tight 37.5 and 37.9 ms mean over two runs, where
+   one-atom files took about 29 ms and two-atom files about 62 ms (28% of the
+   files). So tight packing makes random small-file reads about 10% slower and
+   uses 11.5% fewer atoms. Seeks dominate, so a second atom roughly doubles
+   the time. This did not test reading neighbouring files in order, where
+   tight packing should help. `--pack {tight,straddle,aligned}` now selects
+   the rule, with tight the default. Still to do: add a start alignment for
+   files (1 KiB or 4 KiB, option `--align`) and re-measure packing; test
+   resuming an interrupted import on a real store. The original text
+   follows.
    **Original task:** Build
    the tables in [index-format.md](index-format.md), pack a sample directory
    of mixed sizes into 1 MiB atoms, write the extents, stripes and pieces,
