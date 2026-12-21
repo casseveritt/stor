@@ -171,8 +171,14 @@ existing store.
    uses 11.5% fewer atoms. Seeks dominate, so a second atom roughly doubles
    the time. This did not test reading neighbouring files in order, where
    tight packing should help. `--pack {tight,straddle,aligned}` now selects
-   the rule, with tight the default. Still to do: add a start alignment for
-   files (1 KiB or 4 KiB, option `--align`) and re-measure packing; test
+   the rule, with tight the default. Start alignment: `--align` (default 4096) starts every file on a
+   4 KiB boundary within its atom. On the same directory: 3,510 atoms
+   against 3,506 unaligned, with 3.9 MB (0.1%) of alignment padding, and it
+   read back with 0 bad. Cold random reads were no different (about 38 ms
+   mean for both, within run-to-run noise), so on a hard disk it does not
+   speed reads; it is there for page-aligned FUSE and `sendfile` reads and
+   for tidy ranges. The alignment cost on the whole catalog, with its many
+   tiny files, is not measured. Still to do: that measurement; test
    resuming an interrupted import on a real store. The original text
    follows.
    **Original task:** Build

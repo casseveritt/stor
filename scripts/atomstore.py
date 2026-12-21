@@ -131,7 +131,8 @@ class Packer:
     """Streams file data into atoms. Large files start on an atom boundary.
     A file's rows are written to the index only once all its atoms are sealed."""
 
-    def __init__(self, db, segs, secret, cipher, stats, straddle=False, tight=False):
+    def __init__(self, db, segs, secret, cipher, stats, straddle=False, tight=False, align=4096):
+        self.align = align
         self.straddle = straddle
         self.tight = tight
         self.db, self.segs, self.secret, self.cipher, self.stats = db, segs, secret, cipher, stats
@@ -186,8 +187,20 @@ class Packer:
         self.db.commit()
         self.since_commit = 0
 
+    def _align_start(self):
+        pad = -len(self.buf) % self.align if self.buf else 0
+        if not pad:
+            return
+        if len(self.buf) + pad >= ATOM:
+            self._seal()
+        else:
+            self.buf += bytes(pad)
+            self.stats["align_pad"] += pad
+
     def add_file(self, b3, size, path, relpaths):
         h = blake3.blake3()
+        if size:
+            self._align_start()
         if size <= ATOM:
             with open(path, "rb") as f:
                 data = f.read()
@@ -260,8 +273,8 @@ def cmd_import(a):
         "select b3sum, size, min(relpath) m from relpaths "
         "where substr(relpath,1,?)=? group by b3sum order by m", (len(prefix), prefix)).fetchall()
     done = {r[0] for r in db.execute("select b3sum from files")}
-    stats = dict(atoms=0, files=0, bytes=0, pad=0, skipped=0, errors=0)
-    pk = Packer(db, segs, secret, a.cipher, stats, a.pack != "aligned", a.pack == "tight")
+    stats = dict(atoms=0, files=0, bytes=0, pad=0, align_pad=0, skipped=0, errors=0)
+    pk = Packer(db, segs, secret, a.cipher, stats, a.pack != "aligned", a.pack == "tight", a.align)
     t0 = time.time()
     for n, (b3, size, _) in enumerate(rows):
         if b3 in done:
@@ -281,11 +294,11 @@ def cmd_import(a):
     pk.finish()
     dt = time.time() - t0
     atoms = stats["atoms"]
-    print("imported %(files)d files, %(bytes)d bytes into %(atoms)d atoms; padding %(pad)d bytes; "
-          "skipped %(skipped)d; errors %(errors)d" % stats)
+    print("imported %(files)d files, %(bytes)d bytes into %(atoms)d atoms; tail padding %(pad)d bytes, "
+          "alignment padding %(align_pad)d bytes; skipped %(skipped)d; errors %(errors)d" % stats)
     if atoms:
         print("packing: %.1f%% of atom space is padding; %.1f s; %.1f MB/s" % (
-            100.0 * stats["pad"] / (atoms * ATOM), dt, stats["bytes"] / 1e6 / max(dt, 1e-9)))
+            100.0 * (stats["pad"] + stats["align_pad"]) / (atoms * ATOM), dt, stats["bytes"] / 1e6 / max(dt, 1e-9)))
 
 
 def piece_for_atom(db, atom):
@@ -452,6 +465,8 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--secret", required=True)
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
+    p.add_argument("--align", type=int, default=4096,
+                   help="start every file on a multiple of this many bytes within its atom (power of two, default 4096)")
     p.add_argument("--pack", choices=["tight", "straddle", "aligned"], default="tight",
                    help="tight (default): files may start and span anywhere, no padding; "
                         "straddle: only files of 1 MiB or less may span atoms; "
