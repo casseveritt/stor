@@ -285,6 +285,26 @@ existing store.
    proposes keeping the tree (about 32 KiB per atom) so a challenge reads
    only one chunk. A SIMD or Rust version (`bao`) can replace the C core
    later; the tree is defined by BLAKE3, and `test_b3tree.py` is the check.
+6d. **Holder on another machine (2026-12-20).** A holder process on `log`
+   (a Pi, aarch64, reached over ssh from a PC; data under `/stor0`, code and a
+   venv in `~/stor-holder`), with a test store of 82 files (125 MB, 120 atoms,
+   {2,4}). Link about 12 MB/s up and 7 MB/s down. Results:
+   copying 100 pieces 10.9 MB/s; 100 challenges about 7 s (70 ms each, round
+   trip and disk read included); a single flipped bit inside a stored piece
+   failed its challenge, reset its pass count, was left waiting by `finish`,
+   and `move --redo-failed` replaced it; the ssh connection killed mid-copy
+   and the remote holder dying mid-batch both left nothing recorded in the
+   owner's index, and a re-run completed; after `finish` moved all 160 test
+   pieces to `log`, the source parity directory deleted and the local data
+   site lost, all 82 files read back (2.7 MB/s, bounded by the link: each
+   rebuilt stripe pulls two 1 MiB pieces); `repair` rebuilt the 80 lost
+   local pieces from pieces at `log`; with `log`'s main holder unreachable,
+   the files read from the other pieces at 11.8 MB/s. A mistake of mine worth
+   keeping: I put all four pieces of 20 stripes on `log` under two holder
+   labels, so when `log` was unreachable those stripes were correctly lost.
+   The placement rule works on labels, so labels must name real failure
+   domains. Not tested: anything over a real WAN or a flaky link, a partner
+   that is offline for days, a hostile holder, and more than one owner.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.

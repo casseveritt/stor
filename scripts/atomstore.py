@@ -1175,6 +1175,19 @@ def cmd_move(a):
         if db.execute("select 1 from holders where id=?", (h,)).fetchone() is None:
             sys.exit("unknown holder %r (see addholder)" % h)
     src, dst = rd.holder_io(a.src), rd.holder_io(a.dst)
+    if a.redo_failed:
+        # copies that failed a challenge and have not passed since: drop the bad remote copy and
+        # forget the move, so the piece is copied again below
+        redo = db.execute("select m.stripe, m.pos, p.root from moves m join pieces p using (stripe, pos) "
+                          "where m.dst=? and m.fails > 0 and m.passes = 0", (a.dst,)).fetchall()
+        for stripe, pos, root in redo:
+            try:
+                dst.delete(root)
+            except IOError as e:
+                print("could not delete the bad copy of stripe %d pos %d: %s" % (stripe, pos, e), file=sys.stderr)
+            db.execute("delete from moves where stripe=? and pos=?", (stripe, pos))
+        db.commit()
+        print("%d failed copies dropped for a fresh copy" % len(redo))
     rows = db.execute("select stripe, pos, root from pieces where holder=? and (stripe, pos) not in "
                       "(select stripe, pos from moves) order by stripe, pos", (a.src,)).fetchall()
     if a.limit:
@@ -1453,7 +1466,8 @@ def main():
     p = sp.add_parser("addholder"); p.add_argument("--out", required=True); p.add_argument("--id", required=True)
     p.add_argument("--site"); p.add_argument("spec"); p.set_defaults(fn=cmd_addholder)
     p = sp.add_parser("move"); p.add_argument("--out", required=True); p.add_argument("--from", dest="src", required=True)
-    p.add_argument("--to", dest="dst", required=True); p.add_argument("--limit", type=int, default=0); p.set_defaults(fn=cmd_move)
+    p.add_argument("--to", dest="dst", required=True); p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--redo-failed", action="store_true"); p.set_defaults(fn=cmd_move)
     p = sp.add_parser("check"); p.add_argument("--out", required=True); p.add_argument("--sample", type=int, default=0)
     p.set_defaults(fn=cmd_check)
     p = sp.add_parser("finish"); p.add_argument("--out", required=True)

@@ -62,6 +62,10 @@ MB/s on the same disk.
    more than `n - k` pieces of a stripe at one site. The index points at the
    new home before the old copy is deleted.
 
+A copy that fails a challenge has its pass count reset to zero and is never
+finished. `move --redo-failed` deletes such a copy at the holder, forgets the
+move and copies the piece again.
+
 How many passes over how long is the node's policy, not part of this protocol.
 
 ## Limits of the prototype
