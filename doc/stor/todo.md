@@ -141,7 +141,23 @@ existing store.
    large batch, and rebuilding the map by scanning. Also check segment size
    (256 MiB against 1 GiB) and that a FAT32 volume works at 1 GiB segments.
    Report which wins where and whether the recommendation holds.
-5. **A packer for a small sample (needs the index format agreed).** Build
+5. **A packer for a small sample -- first version done (2026-12-20).**
+   `scripts/atomstore.py` (commands `import`, `ls`, `stat`, `get`, `verify`,
+   `info`) packs files from a catalog prefix into 1 MiB atoms with k=1,
+   n=1, one local piece each, derives each key as
+   `blake3(secret + salt, derive_key_context)`, encrypts with AES-256-CTR
+   (cipher id 1) only when an atom is sealed, and stores atoms in 1 GiB
+   segment files with a local `atom_map`. Packing rule: files group by their
+   lowest relpath, a file over 1 MiB starts on an atom boundary, a smaller
+   file never spans atoms, and one file is stored once however many
+   relpaths it has. Trial on `cindy/other stuff` from the p.local catalog
+   (1,952 distinct files, 3.68 GB, 2,016 relpaths) into
+   `/stor0/atoms-trial`: 3,962 atoms (4.15 GB, 13% padding), index 2.5 MB,
+   every file read back through the atoms matched its catalog hash (0 bad,
+   68 MB/s single-threaded). Still to do: try letting small files span atom
+   boundaries and compare padding against extra atom reads; test resuming an
+   interrupted import on a real store; the original text follows.
+   **Original task:** Build
    the tables in [index-format.md](index-format.md), pack a sample directory
    of mixed sizes into 1 MiB atoms, write the extents, stripes and pieces,
    derive each key from a master secret and a random salt with BLAKE3's key
