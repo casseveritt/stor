@@ -199,7 +199,21 @@ existing store.
    with its catalog hash. Keep it resumable and keep the old store untouched.
    Report how well small files pack and how many atoms a directory spans
    when files are packed in directory order.
-6. **CLI on the sample.** `ls`, `find`, `stat`, `put`, `get`, `verify` and
+6. **CLI on the sample -- export and FUSE mount done (2026-12-20).**
+   `atomstore.py export` materializes a relpath prefix into a directory,
+   checks each file's hash, writes through a temporary name, hardlinks the
+   extra relpaths of one file, skips files already present, and was checked
+   independently with `b3sum` (527 files, 0 bad). `atomstore.py mount` is a
+   read-only FUSE mount (`fusepy` on `libfuse2`, single-threaded, 16-atom
+   cache, range reads that decrypt only the atoms touched): 2,016 paths
+   hashed through the mount on p.local matched the catalog with 0 bad, at
+   about 38 MB/s on the Seagate, and writes, creates and deletes are refused.
+   Range reads were also tested against whole-file reads (1,560 random
+   ranges, 0 bad). Limits: the mount is not multi-threaded, has no
+   read-ahead beyond the atom cache, decrypts whole atoms, and `put` (adding a
+   single file) is not written; the importer is the way in. The original
+   text follows.
+   **Original task:** `ls`, `find`, `stat`, `put`, `get`, `verify` and
    `export` over the packed sample, sharing one index code path. Then a
    read-only FUSE mount that reads a range by fetching one atom.
 7. **Convert the archive.** Only after the sample passes. One read of the

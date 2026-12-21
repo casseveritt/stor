@@ -20,6 +20,8 @@ Commands:
     ls       --out DIR [PREFIX]
     stat     --out DIR RELPATH
     get      --out DIR --secret FILE RELPATH DEST
+    export   --out DIR --secret FILE [--prefix P] [--force] DEST
+    mount    --out DIR --secret FILE MOUNTPOINT      (read-only FUSE, needs fusepy)
     verify   --out DIR --secret FILE [--sample N]
     info     --out DIR
 """
@@ -317,24 +319,60 @@ class Reader:
         self.db = sqlite3.connect(os.path.join(out, "index.db"))
         self.segs = Segments(out)
         self.secret = secret
-        self.cache = (None, None)
+        self.cache = {}
+        self.cache_max = 16
 
     def atom(self, atom):
-        if self.cache[0] == atom:
-            return self.cache[1]
+        if atom in self.cache:
+            pt = self.cache.pop(atom)
+            self.cache[atom] = pt
+            return pt
         root, salt, cipher = piece_for_atom(self.db, atom)
         seg, slot = self.db.execute("select seg, slot from atom_map where root=?", (root,)).fetchone()
         ct = self.segs.read(seg, slot)
         if blake3.blake3(ct).hexdigest() != root:
             raise IOError("atom %d fails its root" % atom)
         pt = crypt(cipher, derive_key(self.secret, salt), ct)
-        self.cache = (atom, pt)
+        self.cache[atom] = pt
+        while len(self.cache) > self.cache_max:
+            self.cache.pop(next(iter(self.cache)))
         return pt
+
+    def read_range(self, b3, offset, size):
+        """Bytes [offset, offset+size) of the file b3, without reading the rest."""
+        out = []
+        pos = 0  # file offset where the current extent starts
+        for atom, off, ln in self.extents(b3):
+            if offset < pos + ln and size > 0:
+                rel = max(offset - pos, 0)
+                take = min(ln - rel, size)
+                a, o = atom + (off + rel) // ATOM, (off + rel) % ATOM
+                while take > 0:
+                    n = min(take, ATOM - o)
+                    out.append(self.atom(a)[o:o + n])
+                    take -= n
+                    size -= n
+                    offset += n
+                    a += 1
+                    o = 0
+            pos += ln
+            if size <= 0:
+                break
+        return b"".join(out)
+
+    def extents(self, b3):
+        if not hasattr(self, "_ext"):
+            self._ext = {}
+        if b3 not in self._ext:
+            if len(self._ext) > 4096:
+                self._ext.clear()
+            self._ext[b3] = self.db.execute(
+                "select atom, offset, len from extents where b3sum=? order by seq", (b3,)).fetchall()
+        return self._ext[b3]
 
     def read_file(self, b3):
         h = blake3.blake3()
-        for atom, off, ln in self.db.execute(
-                "select atom, offset, len from extents where b3sum=? order by seq", (b3,)):
+        for atom, off, ln in self.extents(b3):
             while ln > 0:
                 data = self.atom(atom)
                 take = min(ln, ATOM - off)
@@ -402,6 +440,124 @@ def cmd_verify(a):
     sys.exit(1 if bad else 0)
 
 
+def safe_rel(rel):
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise ValueError("unsafe relpath %r" % rel)
+    return os.path.join(*parts)
+
+
+def cmd_export(a):
+    """Materialize files under a relpath prefix into DEST, checking every file's hash.
+    A file with several relpaths is written once and hardlinked for the others."""
+    rd = Reader(a.out, load_secret(a.secret, False))
+    prefix = a.prefix or ""
+    rows = rd.db.execute(
+        "select relpath, b3sum, size from relpaths where substr(relpath,1,?)=? order by b3sum, relpath",
+        (len(prefix), prefix)).fetchall()
+    n = nb = skipped = links = bad = 0
+    first = {}
+    t0 = time.time()
+    for rel, b3, size in rows:
+        dest = os.path.join(a.dest, safe_rel(rel))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.lexists(dest):
+            if not a.force and os.path.getsize(dest) == size:
+                skipped += 1
+                first.setdefault(b3, dest)
+                continue
+            os.unlink(dest)
+        if b3 in first:
+            try:
+                os.link(first[b3], dest)
+                links += 1
+                continue
+            except OSError:
+                pass
+        tmp = dest + ".part"
+        with open(tmp, "wb") as f:
+            for piece in rd.read_file(b3):
+                f.write(piece)
+        if rd.last != b3:
+            bad += 1
+            os.unlink(tmp)
+            print("HASH MISMATCH", rel, file=sys.stderr)
+            continue
+        os.rename(tmp, dest)
+        first[b3] = dest
+        n += 1
+        nb += size
+    dt = time.time() - t0
+    print("exported %d files (%d bytes), %d hardlinks, %d skipped, %d bad, in %.1f s" % (n, nb, links, skipped, bad, dt))
+    sys.exit(1 if bad else 0)
+
+
+def cmd_mount(a):
+    """Read-only FUSE mount of the stored files, by relpath. Needs fusepy."""
+    import errno
+    import stat as st
+    try:
+        from fuse import FUSE, FuseOSError, Operations
+    except ImportError:
+        sys.exit("needs fusepy: pip install fusepy (and libfuse2)")
+    rd = Reader(a.out, load_secret(a.secret, False))
+    mtime = int(os.path.getmtime(os.path.join(a.out, "index.db")))
+    files, dirs = {}, {"": set()}
+    for rel, b3, size in rd.db.execute("select relpath, b3sum, size from relpaths"):
+        parts = [p for p in rel.split("/") if p]
+        if not parts:
+            continue
+        path = "/".join(parts)
+        files[path] = (b3, size)
+        parent = ""
+        for i, name in enumerate(parts):
+            cur = "/".join(parts[:i + 1])
+            dirs.setdefault(parent, set()).add(name)
+            if i < len(parts) - 1:
+                dirs.setdefault(cur, set())
+            parent = cur
+
+    class AtomFS(Operations):
+        def _p(self, path):
+            return path.strip("/")
+
+        def getattr(self, path, fh=None):
+            p = self._p(path)
+            if p in dirs and p not in files:
+                return dict(st_mode=st.S_IFDIR | 0o555, st_nlink=2 + len(dirs[p]), st_mtime=mtime, st_atime=mtime, st_ctime=mtime)
+            if p in files:
+                return dict(st_mode=st.S_IFREG | 0o444, st_nlink=1, st_size=files[p][1], st_mtime=mtime, st_atime=mtime, st_ctime=mtime)
+            raise FuseOSError(errno.ENOENT)
+
+        def readdir(self, path, fh):
+            p = self._p(path)
+            if p not in dirs:
+                raise FuseOSError(errno.ENOENT)
+            return [".", ".."] + sorted(dirs[p])
+
+        def open(self, path, flags):
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC):
+                raise FuseOSError(errno.EROFS)
+            if self._p(path) not in files:
+                raise FuseOSError(errno.ENOENT)
+            return 0
+
+        def read(self, path, size, offset, fh):
+            b3, fsize = files[self._p(path)]
+            if offset >= fsize:
+                return b""
+            try:
+                return rd.read_range(b3, offset, min(size, fsize - offset))
+            except (IOError, KeyError):
+                raise FuseOSError(errno.EIO)
+
+        def statfs(self, path):
+            return dict(f_bsize=ATOM, f_frsize=ATOM, f_blocks=0, f_bfree=0, f_bavail=0, f_files=len(files))
+
+    print("mounting %d files from %s at %s (read-only); unmount with fusermount -u" % (len(files), a.out, a.mountpoint))
+    FUSE(AtomFS(), a.mountpoint, foreground=not a.background, ro=True, nothreads=True, fsname="atomstore")
+
+
 def drop_cache(out):
     d = os.path.join(out, "segments")
     for name in os.listdir(d):
@@ -430,7 +586,7 @@ def cmd_bench(a):
         drop_cache(out)
         times = {1: [], 2: []}
         for b in picks:
-            rd.cache = (None, None)
+            rd.cache = {}
             t = time.perf_counter()
             for _ in rd.read_file(b):
                 pass
@@ -480,6 +636,11 @@ def main():
     p.add_argument("relpath"); p.add_argument("dest"); p.set_defaults(fn=cmd_get)
     p = sp.add_parser("verify"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
     p.add_argument("--sample", type=int, default=0); p.set_defaults(fn=cmd_verify)
+    p = sp.add_parser("export"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
+    p.add_argument("--prefix", default=""); p.add_argument("--force", action="store_true")
+    p.add_argument("dest"); p.set_defaults(fn=cmd_export)
+    p = sp.add_parser("mount"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
+    p.add_argument("--background", action="store_true"); p.add_argument("mountpoint"); p.set_defaults(fn=cmd_mount)
     p = sp.add_parser("bench"); p.add_argument("--out", required=True, nargs="+"); p.add_argument("--secret", required=True)
     p.add_argument("--n", type=int, default=300); p.add_argument("--seed", type=int, default=1)
     p.add_argument("--max-size", type=int, default=ATOM); p.set_defaults(fn=cmd_bench)
