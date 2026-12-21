@@ -391,6 +391,15 @@ existing store.
    held), threaded writes, and layout identity with the single-threaded
    importer. The import was resumed from its last commit; the 1,018 GB already
    written was kept.
+6i. **`info` counts orphans (2026-12-21).** For each directory holder, `info`
+   compares the segment files with the index: slots referenced, orphans
+   (unreferenced slots that still hold data, found with SEEK_DATA), how many
+   of those lie past the last referenced slot (the next import reuses them),
+   and empty slots (released by a delete or never written). Tested with
+   synthetic orphans, a punched hole and a deleted row. While an import runs
+   its uncommitted atoms count as orphans (up to about 130). `scrub` and
+   `verify` do not look for orphans; the cleaner that removes them is not
+   built.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.

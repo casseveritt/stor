@@ -1819,6 +1819,67 @@ def cmd_info(a):
         "select count(*) from (select stripe, site, count(*) c from pieces group by stripe, site) p "
         "join stripes s using (stripe) where s.n > s.k and p.c > s.n - s.k").fetchone()[0])
     print("index.db bytes", os.path.getsize(os.path.join(a.out, "index.db")))
+    for hid, path in db.execute("select id, path from holders order by id").fetchall():
+        if path.startswith("proc:"):
+            continue
+        r = slot_report(db, hid, a.out if path == "" else path)
+        if r:
+            print("holder %s slots: %d referenced; %d orphans holding data nothing refers to (%.1f MiB, %d of them "
+                  "past the last referenced slot, which the next import reuses); %d unreferenced empty slots (released or never written)" % (
+                      (hid,) + r))
+
+
+def slot_report(db, hid, base):
+    """Compare the slots a holder's segment files hold with the slots the index refers to.
+    Returns (referenced, orphans, orphan MiB, orphans past the last referenced slot, empty slots) or None if there are no segment files.
+    Orphans are unreferenced slots below the end of a segment file that still hold data; while an
+    import is running, its uncommitted atoms show up here."""
+    sdir = os.path.join(base, "segments")
+    if not os.path.isdir(sdir):
+        return None
+    sizes = {}
+    for f in os.listdir(sdir):
+        if f.startswith("seg-") and f.endswith(".dat"):
+            sizes[int(f[4:9])] = os.path.getsize(os.path.join(sdir, f))
+    if not sizes:
+        return None
+    end = max(seg * SLOTS_PER_SEG + (sz + ATOM - 1) // ATOM for seg, sz in sizes.items())
+    refd = [r[0] for r in db.execute("select seg * ? + slot from atom_map where holder=? order by 1", (SLOTS_PER_SEG, hid))]
+    last = refd[-1] if refd else -1
+    orphans = tail = holes = 0
+    fds = {}
+    try:
+        def gap_slots():
+            prev = -1
+            for r in refd + [end]:
+                for slot in range(prev + 1, r):
+                    yield slot
+                prev = max(prev, r)
+        for slot in gap_slots():
+            seg, s = divmod(slot, SLOTS_PER_SEG)
+            if seg not in sizes or s * ATOM >= sizes[seg]:
+                holes += 1  # a segment file that is missing or shorter than the slot
+                continue
+            if seg not in fds:
+                if len(fds) > 8:
+                    for fd in fds.values():
+                        os.close(fd)
+                    fds.clear()
+                fds[seg] = os.open(os.path.join(sdir, "seg-%05d.dat" % seg), os.O_RDONLY)
+            try:
+                off = os.lseek(fds[seg], s * ATOM, os.SEEK_DATA)
+            except OSError:  # ENXIO: no data at or after this offset
+                holes += 1
+                continue
+            if off < (s + 1) * ATOM:
+                orphans += 1
+                tail += slot > last
+            else:
+                holes += 1
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+    return (len(refd), orphans, orphans * ATOM / 2**20, tail, holes)
 
 
 def main():
