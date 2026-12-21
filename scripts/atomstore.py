@@ -24,6 +24,7 @@ Commands:
     mount    --out DIR --secret FILE MOUNTPOINT      (read-only FUSE, needs fusepy)
     verify   --out DIR --secret FILE [--sample N]
     stripe   --out DIR --secret FILE --k K --n N [--parity-dir D --parity-site S]
+    repair   --out DIR --secret FILE [--to HOLDER] [--dry-run]
     scrub    --out DIR --secret FILE [--sample N]
     info     --out DIR
 """
@@ -127,6 +128,13 @@ def open_db(out):
     return db
 
 
+def next_free_slot(db, holder):
+    """First slot after the highest one ever allocated at this holder. Slots are never
+    reused, so this stays right after repair leaves stale rows behind."""
+    r = db.execute("select max(seg * ? + slot) from atom_map where holder=?", (SLOTS_PER_SEG, holder)).fetchone()[0]
+    return 0 if r is None else r + 1
+
+
 class Segments:
     def __init__(self, out):
         self.dir = os.path.join(out, "segments")
@@ -165,7 +173,7 @@ class Packer:
         self.db, self.segs, self.secret, self.cipher, self.stats = db, segs, secret, cipher, stats
         r = db.execute("select max(first_atom + k) from stripes").fetchone()[0]
         self.next_atom = 0 if r is None else r
-        self.next_slot = db.execute("select count(*) from atom_map where holder='local'").fetchone()[0]
+        self.next_slot = next_free_slot(db, "local")
         self.buf = bytearray()
         self.pending = []  # (last_atom, b3, size, extents, relpath_rows)
         self.since_commit = 0
@@ -758,7 +766,7 @@ def cmd_stripe(a):
                      "(n - k = %d); use a larger n, more parity sites, or --allow-weak" % (worst, stripe, parity, parity))
     rd = Reader(a.out, secret)
     psegs = Segments(pdir)
-    slot = db.execute("select count(*) from atom_map where holder=?", (a.parity_site,)).fetchone()[0]
+    slot = next_free_slot(db, a.parity_site)
     made = done = 0
     t0 = time.time()
     for stripe, first, sk, sn in stripes:
@@ -786,6 +794,97 @@ def cmd_stripe(a):
     db.commit()
     dt = time.time() - t0
     print("added %d parity pieces to %d stripes at holder %s in %.1f s" % (made, done, a.parity_site, dt))
+
+
+def cmd_repair(a):
+    """Find pieces that are missing or fail their root, rebuild each from any k good
+    pieces of its stripe, and write it back under a fresh salt (and so a fresh key and
+    root) into a new slot. The index row changes only after the new piece is synced."""
+    import zfec
+    secret = load_secret(a.secret, False)
+    rd = Reader(a.out, secret)
+    db = rd.db
+    target = None
+    if a.to:
+        r = db.execute("select path, site from holders where id=?", (a.to,)).fetchone()
+        if r is None:
+            sys.exit("unknown holder %r (add it with `stripe` first)" % a.to)
+        target = (a.to, r[1])
+        os.makedirs(os.path.join(a.out if r[0] == "" else r[0], "segments"), exist_ok=True)
+    stripes = db.execute("select stripe, first_atom, k, n from stripes order by first_atom").fetchall()
+    if a.sample:
+        import random
+        stripes = random.sample(stripes, min(a.sample, len(stripes)))
+    slots = {}
+    touched = set()
+    scanned = broken = fixed = lost = refused = 0
+    t0 = time.time()
+    for stripe, first, k, n in stripes:
+        scanned += 1
+        plain, bad = {}, []
+        for pos in range(n):
+            try:
+                plain[pos] = rd.piece_plain(stripe, pos)
+            except IOError:
+                bad.append(pos)
+        if not bad:
+            continue
+        broken += len(bad)
+        if len(plain) < k:
+            lost += 1
+            print("LOST stripe %d: %d of %d needed pieces readable" % (stripe, len(plain), k), file=sys.stderr)
+            continue
+        if target:
+            kept = [r[0] for pos in plain for r in [db.execute("select site from pieces where stripe=? and pos=?", (stripe, pos)).fetchone()]]
+            counts = {}
+            for site in kept + [target[1]] * len(bad):
+                counts[site] = counts.get(site, 0) + 1
+            if max(counts.values()) > n - k and not a.allow_weak:
+                refused += len(bad)
+                print("PLACEMENT refused for stripe %d: %s would hold %d pieces, only %d may be lost" % (
+                    stripe, target[1], counts[target[1]], n - k), file=sys.stderr)
+                continue
+        if a.dry_run:
+            continue
+        if all(i in plain for i in range(k)):
+            data = [plain[i] for i in range(k)]
+        else:
+            idx = sorted(plain)[:k]
+            data = [bytes(b) for b in zfec.Decoder(k, n).decode([plain[i] for i in idx], idx)]
+        parity_bad = [p for p in bad if p >= k]
+        enc = dict(zip(parity_bad, zfec.Encoder(k, n).encode(data, parity_bad))) if parity_bad else {}
+        for pos in bad:
+            blk = bytes(data[pos]) if pos < k else bytes(enc[pos])
+            old = db.execute("select cipher, holder, site from pieces where stripe=? and pos=?", (stripe, pos)).fetchone()
+            cipher, holder, site = old
+            if target:
+                holder, site = target
+            if holder not in slots:
+                slots[holder] = next_free_slot(db, holder)
+            path = db.execute("select path from holders where id=?", (holder,)).fetchone()[0]
+            os.makedirs(os.path.join(a.out if path == "" else path, "segments"), exist_ok=True)
+            segs = rd.holder_segs(holder)
+            salt = os.urandom(16)
+            ct = crypt(cipher, derive_key(secret, salt), blk)
+            root = blake3.blake3(ct).hexdigest()
+            slot = slots[holder]
+            slots[holder] += 1
+            segs.write(slot, ct)
+            touched.add(holder)
+            db.execute("insert into atom_map values (?,?,?,?)", (holder, root, slot // SLOTS_PER_SEG, slot % SLOTS_PER_SEG))
+            db.execute("update pieces set root=?, salt=?, cipher=?, holder=?, site=?, state=1, checked=? where stripe=? and pos=?",
+                       (root, salt, cipher, holder, site, int(time.time()), stripe, pos))
+            fixed += 1
+        if fixed and fixed % 64 < len(bad):
+            for h in touched:
+                rd.holder_segs(h).sync()
+            db.commit()
+    for h in touched:
+        rd.holder_segs(h).sync()
+    db.commit()
+    print("%s %d stripes: %d bad pieces found, %d rebuilt, %d stripes lost, %d refused by placement, %.1f s" % (
+        "dry run over" if a.dry_run else "repaired", scanned, broken, fixed, lost, refused, time.time() - t0))
+    sys.exit(1 if (lost or refused) else 0)
 
 
 def cmd_scrub(a):
@@ -871,6 +970,10 @@ def main():
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
     p.add_argument("--allow-weak", action="store_true", help="allow a site to hold more than n - k pieces of a stripe")
     p.set_defaults(fn=cmd_stripe)
+    p = sp.add_parser("repair"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
+    p.add_argument("--to", help="re-home rebuilt pieces at this holder instead of their old one")
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--sample", type=int, default=0)
+    p.add_argument("--allow-weak", action="store_true"); p.set_defaults(fn=cmd_repair)
     p = sp.add_parser("scrub"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
     p.add_argument("--sample", type=int, default=0); p.set_defaults(fn=cmd_scrub)
     p = sp.add_parser("bench"); p.add_argument("--out", required=True, nargs="+"); p.add_argument("--secret", required=True)

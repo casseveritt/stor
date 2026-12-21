@@ -237,9 +237,26 @@ existing store.
    existed. Limits: the second holder is a directory on the same drive, so
    this tests the code, not the failure domains; placement is checked
    against the rule but nothing yet repairs a lost piece; and the leftover
-   odd atom of a store becomes a `{1,3}` stripe. Not yet done: repair
-   (rewriting a lost piece under a fresh salt), moving parity over a
-   network, and stripes whose `k` and `n` differ across the catalog.
+   odd atom of a store becomes a `{1,3}` stripe. Not yet done: moving parity over a network, and stripes whose `k` and
+   `n` differ across the catalog.
+   **Repair (2026-12-20).** `atomstore.py repair` finds pieces that are
+   missing or fail their root, rebuilds each from any `k` good pieces,
+   encrypts it under a fresh salt, writes it to a new slot, syncs, and only
+   then updates the `pieces` row; `--to HOLDER` re-homes the rebuilt pieces
+   (placement rule enforced), `--dry-run` only counts. Old slots become
+   stale `atom_map` rows for a cleaner to reclaim, and slots are allocated
+   after the highest ever used so they are never reused. Real test on the
+   trial store: local segments moved away (a simulated site loss), repair
+   killed with SIGKILL after 40 s (576 of 3,510 pieces already rebuilt and
+   committed), re-run found exactly the other 2,934 and rebuilt them in
+   182 s; scrub 7,020 pieces, 0 bad; all 1,952 files read back from the
+   rebuilt local pieces alone with the parity holder away. On small stores:
+   corrupted pieces, a whole lost site, re-homing at a new holder,
+   placement refusal, unrecoverable stripes reported (exit 1), and an
+   import after a repair (no slot collisions). All failures so far are
+   simulated: directories moved or deleted, bytes flipped, a killed
+   process, and both holders on one drive. Real disks, a network and an
+   uncooperative partner are untested.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.

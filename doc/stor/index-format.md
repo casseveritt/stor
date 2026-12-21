@@ -279,6 +279,16 @@ Opening an index made before this change adds the `holder` column to
 
 ## Open points
 
+- Staging holders (proposed, not decided). A local directory holds pieces
+  that are waiting to move to a remote holder. The move copies the piece
+  byte for byte (same salt and root), challenges it at the remote, and
+  deletes the local copy only after a node-chosen number of passes over a
+  minimum time. This needs a second location per piece during the move
+  (a `moves` table with target holder, pass count and first and last pass
+  times, or a `staged` state) and a pass count, since `checked` holds only
+  the last time. Only the remote holder counts toward placement while
+  staged.
+
 - Whether `holder` should name the partner's public key, a local store, or
   both with a separate address cache.
 - Whether `pieces` needs a `bond` reference for accounting, or whether the
