@@ -16,7 +16,8 @@ A throwaway secret is created on first use. Do not rely on it for real data
 until recovery is built.
 
 Commands:
-    import   --catalog DB --files DIR --prefix P --out DIR --secret FILE
+    import   --catalog DB --files DIR --prefix P --out DIR --secret FILE [--plain-index]
+    encrypt-index --out DIR --secret FILE   (convert a plain index.db to SQLCipher)
     ls       --out DIR [PREFIX]
     stat     --out DIR RELPATH
     get      --out DIR --secret FILE RELPATH DEST
@@ -44,6 +45,10 @@ import shlex
 import struct
 import subprocess
 import sqlite3
+try:
+    import sqlcipher3 as sqlcipher  # optional: encrypted index
+except ImportError:
+    sqlcipher = None
 import sys
 import threading
 import time
@@ -118,6 +123,50 @@ def load_secret(path, create):
     return s
 
 
+SQLITE_MAGIC = b"SQLite format 3\0"
+INDEX_KEY_CONTEXT = "stor atomstore index key v1"
+
+
+def index_key(secret):
+    return blake3.blake3(secret, derive_key_context=INDEX_KEY_CONTEXT).digest(32)
+
+
+def _keyed(path, secret):
+    if sqlcipher is None:
+        sys.exit("index.db is encrypted, which needs the sqlcipher3 module (pip install sqlcipher3-binary)")
+    db = sqlcipher.connect(path)
+    db.execute("pragma key = \"x'%s'\"" % index_key(secret).hex())
+    try:
+        db.execute("select count(*) from sqlite_master").fetchone()
+    except sqlcipher.DatabaseError:
+        sys.exit("cannot open %s: wrong secret, or not an index" % path)
+    return db
+
+
+def index_connect(out, secret=None, plain=False):
+    """Open (or create) the store's index. A new index is encrypted with SQLCipher under a key
+    derived from the master secret unless plain=True; an existing one is opened as it is (a file
+    that does not start with the SQLite header is taken to be encrypted)."""
+    path = os.path.join(out, "index.db")
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        with open(path, "rb") as f:
+            encrypted = f.read(16) != SQLITE_MAGIC
+    else:
+        encrypted = not plain
+    if not encrypted:
+        return sqlite3.connect(path)
+    if secret is None:
+        sys.exit("the index is encrypted: pass --secret FILE")
+    return _keyed(path, secret)
+
+
+def opt_secret(a):
+    """The master secret if the command was given one (commands that only touch the index
+    need it only when the index is encrypted)."""
+    f = getattr(a, "secret", None)
+    return load_secret(f, False) if f else None
+
+
 def migrate(db):
     """Bring an older index up to date: atom_map gains a holder column; the
     holders table has the implicit local holder (path '' means the store dir)."""
@@ -139,9 +188,9 @@ def migrate(db):
     db.commit()
 
 
-def open_db(out):
+def open_db(out, secret=None, plain=False):
     os.makedirs(os.path.join(out, "segments"), exist_ok=True)
-    db = sqlite3.connect(os.path.join(out, "index.db"))
+    db = index_connect(out, secret, plain)
     cols = [r[1] for r in db.execute("pragma table_info(atom_map)")]
     if cols and "holder" not in cols:
         migrate(db)
@@ -629,7 +678,7 @@ class Packer:
 
 def cmd_import(a):
     secret = load_secret(a.secret, True)
-    db = open_db(a.out)
+    db = open_db(a.out, secret, a.plain_index)
     segs = Segments(a.out)
     src = sqlite3.connect("file:%s?mode=ro" % a.catalog, uri=True)
     prefix = a.prefix
@@ -701,7 +750,7 @@ def stripe_for_atom(db, atom):
 class Reader:
     def __init__(self, out, secret, db=None):
         self.out = out
-        self.db = db or sqlite3.connect(os.path.join(out, "index.db"))
+        self.db = db or index_connect(out, secret)
         migrate(self.db)
         self.holders = {}
         self.secret = secret
@@ -828,7 +877,7 @@ def lookup(db, relpath):
 
 
 def cmd_ls(a):
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     p = a.prefix or ""
     for rp, sz in db.execute("select relpath, size from relpaths where substr(relpath,1,?)=? order by relpath",
                              (len(p), p)):
@@ -836,7 +885,7 @@ def cmd_ls(a):
 
 
 def cmd_stat(a):
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     b3, size = lookup(db, a.relpath)
     print("b3sum", b3, "size", size)
     for e in db.execute("select seq, atom, offset, len from extents where b3sum=? order by seq", (b3,)):
@@ -1015,7 +1064,7 @@ def cmd_bench(a):
     # pick the same files (by b3sum) for every store
     common = None
     for out in a.out:
-        db = sqlite3.connect(os.path.join(out, "index.db"))
+        db = index_connect(out, secret)
         s = {r[0] for r in db.execute("select b3sum from files where size > 0 and size <= ?", (a.max_size,))}
         common = s if common is None else common & s
     picks = rng.sample(sorted(common), min(a.n, len(common)))
@@ -1135,7 +1184,7 @@ def stripes_covering(db, atoms):
 def cmd_stripe(a):
     import zfec
     secret = load_secret(a.secret, False)
-    db = open_db(a.out)
+    db = open_db(a.out, secret)
     k, parity = a.k, a.n - a.k
     if parity < 0 or k < 1:
         sys.exit("need n >= k >= 1")
@@ -1348,7 +1397,7 @@ def cmd_serve(a):
 
 def cmd_addholder(a):
     """Register a holder. SPEC is a directory, or `proc:COMMAND` for a holder process."""
-    db = open_db(a.out)
+    db = open_db(a.out, opt_secret(a))
     spec = a.spec if a.spec.startswith("proc:") else os.path.abspath(a.spec)
     r = db.execute("select path, site from holders where id=?", (a.id,)).fetchone()
     if r and r[0] != spec:
@@ -1381,7 +1430,7 @@ def cmd_move(a):
     """Copy pieces from one holder to another, byte for byte (same salt, same root), and
     record each in `moves`. The source copy stays. `check` then challenges the new copy,
     and `finish` deletes the source copy once it has passed enough times."""
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     rd = Reader(a.out, None, db=db)
     for h in (a.src, a.dst):
         if db.execute("select 1 from holders where id=?", (h,)).fetchone() is None:
@@ -1433,7 +1482,7 @@ def cmd_place(a):
     rotation (stripe i, position p goes to site (i + p) mod number of sites), by copying each piece
     that is not already where the plan wants it. The copies wait in `moves` like any other, for
     `check` and `finish`. Refuses a plan that puts more than n - k pieces of a stripe at one site."""
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     rd = Reader(a.out, None, db=db)
     sites = a.sites.split(",")
     info = {}
@@ -1500,7 +1549,7 @@ def cmd_place(a):
 def cmd_check(a):
     """Challenge every copy that is waiting in `moves`; count passes and failures. A failure
     resets the pass count to zero."""
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     rd = Reader(a.out, None, db=db)
     rows = db.execute("select m.stripe, m.pos, m.dst, p.root from moves m join pieces p using (stripe, pos) "
                       "order by m.stripe, m.pos").fetchall()
@@ -1531,7 +1580,7 @@ def cmd_finish(a):
     """Make the new holder the piece's home and delete the source copy, for every move with
     at least --passes passes and an age of at least --days. Refuses a move that would break
     the placement rule."""
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     rd = Reader(a.out, None, db=db)
     cutoff = int(time.time() - a.days * 86400)
     rows = db.execute("select m.stripe, m.pos, m.dst, p.root, p.holder from moves m join pieces p using (stripe, pos) "
@@ -1577,7 +1626,7 @@ def cmd_repair(a):
     root) into a new slot. The index row changes only after the new piece is synced."""
     import zfec
     secret = load_secret(a.secret, False)
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     rd = Reader(a.out, secret, db=db)
     target = None
     if a.to:
@@ -1692,8 +1741,50 @@ def cmd_scrub(a):
     sys.exit(1 if (bad or parity_bad or lost_stripes) else 0)
 
 
+def cmd_encrypt_index(a):
+    """Convert a plain index.db to an encrypted one in place. The plain file is kept as
+    index.db.plain; delete it yourself once the new one has been checked."""
+    secret = load_secret(a.secret, False)
+    path = os.path.join(a.out, "index.db")
+    with open(path, "rb") as f:
+        if f.read(16) != SQLITE_MAGIC:
+            sys.exit("index.db is not a plain SQLite file; nothing to do")
+    for ext in ("-journal", "-wal"):
+        if os.path.exists(path + ext):
+            sys.exit("%s%s exists: an import or other command is using or has crashed on this index" % (path, ext))
+    if sqlcipher is None:
+        sys.exit("needs the sqlcipher3 module")
+    tmp = path + ".enc"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    db = sqlcipher.connect(path)
+    db.execute("attach database ? as enc key \"x'%s'\"" % index_key(secret).hex(), (tmp,))
+    db.execute("select sqlcipher_export('enc')")
+    db.execute("detach database enc")
+    db.close()
+    old, new = sqlite3.connect(path), _keyed(tmp, secret)
+    tables = [r[0] for r in old.execute("select name from sqlite_master where type='table'")]
+    bad = 0
+    for t in tables:
+        x = old.execute('select count(*) from "%s"' % t).fetchone()[0]
+        y = new.execute('select count(*) from "%s"' % t).fetchone()[0]
+        print("%-12s %10d %s" % (t, x, "ok" if x == y else "MISMATCH %d" % y))
+        bad += x != y
+    if sorted(r for r in old.execute("select type,name,sql from sqlite_master")) != \
+            sorted(r for r in new.execute("select type,name,sql from sqlite_master")):
+        print("schema MISMATCH")
+        bad += 1
+    old.close(); new.close()
+    if bad:
+        os.remove(tmp)
+        sys.exit("conversion failed the check; index.db unchanged")
+    os.rename(path, path + ".plain")
+    os.rename(tmp, path)
+    print("index.db is now encrypted; the plain copy is index.db.plain (%d bytes)" % os.path.getsize(path + ".plain"))
+
+
 def cmd_info(a):
-    db = sqlite3.connect(os.path.join(a.out, "index.db"))
+    db = index_connect(a.out, opt_secret(a))
     q = lambda s: db.execute(s).fetchone()[0]
     print("files", q("select count(*) from files"), "relpaths", q("select count(*) from relpaths"),
           "data atoms", q("select coalesce(sum(k),0) from stripes"), "extents", q("select count(*) from extents"))
@@ -1718,6 +1809,7 @@ def main():
     p.add_argument("--secret", required=True)
     p.add_argument("--cipher", type=int, default=CIPHER_AES_CTR)
     p.add_argument("--threads", type=int, default=3, help="worker threads for reading ahead and sealing; 0 runs everything in one thread")
+    p.add_argument("--plain-index", action="store_true", help="create the index unencrypted (default: encrypted with SQLCipher)")
     p.add_argument("--align", type=int, default=4096,
                    help="start every file on a multiple of this many bytes within its atom (power of two, default 4096)")
     p.add_argument("--pack", choices=["tight", "straddle", "aligned"], default="tight",
@@ -1725,9 +1817,9 @@ def main():
                         "straddle: only files of 1 MiB or less may span atoms; "
                         "aligned: no file spans an atom boundary it need not, large files start aligned")
     p.set_defaults(fn=cmd_import)
-    p = sp.add_parser("ls"); p.add_argument("--out", required=True); p.add_argument("prefix", nargs="?")
+    p = sp.add_parser("ls"); p.add_argument("--out", required=True); p.add_argument("--secret"); p.add_argument("prefix", nargs="?")
     p.set_defaults(fn=cmd_ls)
-    p = sp.add_parser("stat"); p.add_argument("--out", required=True); p.add_argument("relpath")
+    p = sp.add_parser("stat"); p.add_argument("--out", required=True); p.add_argument("--secret"); p.add_argument("relpath")
     p.set_defaults(fn=cmd_stat)
     p = sp.add_parser("get"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
     p.add_argument("relpath"); p.add_argument("dest"); p.set_defaults(fn=cmd_get)
@@ -1749,17 +1841,17 @@ def main():
     p.add_argument("--no-native", action="store_true", help="use the pure-Python proof code (for testing)")
     p.add_argument("--die-after-puts", type=int, default=0, help="testing: exit abruptly after this many puts")
     p.set_defaults(fn=cmd_serve)
-    p = sp.add_parser("addholder"); p.add_argument("--out", required=True); p.add_argument("--id", required=True)
+    p = sp.add_parser("addholder"); p.add_argument("--out", required=True); p.add_argument("--secret"); p.add_argument("--id", required=True)
     p.add_argument("--site"); p.add_argument("spec"); p.set_defaults(fn=cmd_addholder)
-    p = sp.add_parser("move"); p.add_argument("--out", required=True); p.add_argument("--from", dest="src", required=True)
+    p = sp.add_parser("move"); p.add_argument("--out", required=True); p.add_argument("--secret"); p.add_argument("--from", dest="src", required=True)
     p.add_argument("--to", dest="dst", required=True); p.add_argument("--limit", type=int, default=0)
     p.add_argument("--redo-failed", action="store_true"); p.set_defaults(fn=cmd_move)
-    p = sp.add_parser("place"); p.add_argument("--out", required=True); p.add_argument("--sites", required=True, help="comma-separated holder ids")
+    p = sp.add_parser("place"); p.add_argument("--out", required=True); p.add_argument("--secret"); p.add_argument("--sites", required=True, help="comma-separated holder ids")
     p.add_argument("--prefix", action="append"); p.add_argument("--limit", type=int, default=0)
     p.add_argument("--allow-weak", action="store_true"); p.set_defaults(fn=cmd_place)
-    p = sp.add_parser("check"); p.add_argument("--out", required=True); p.add_argument("--sample", type=int, default=0)
+    p = sp.add_parser("check"); p.add_argument("--out", required=True); p.add_argument("--secret"); p.add_argument("--sample", type=int, default=0)
     p.set_defaults(fn=cmd_check)
-    p = sp.add_parser("finish"); p.add_argument("--out", required=True)
+    p = sp.add_parser("finish"); p.add_argument("--out", required=True); p.add_argument("--secret")
     p.add_argument("--passes", type=int, required=True); p.add_argument("--days", type=float, required=True)
     p.add_argument("--dry-run", action="store_true"); p.add_argument("--allow-weak", action="store_true"); p.set_defaults(fn=cmd_finish)
     p = sp.add_parser("repair"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
@@ -1771,7 +1863,9 @@ def main():
     p = sp.add_parser("bench"); p.add_argument("--out", required=True, nargs="+"); p.add_argument("--secret", required=True)
     p.add_argument("--n", type=int, default=300); p.add_argument("--seed", type=int, default=1)
     p.add_argument("--max-size", type=int, default=ATOM); p.set_defaults(fn=cmd_bench)
-    p = sp.add_parser("info"); p.add_argument("--out", required=True); p.set_defaults(fn=cmd_info)
+    p = sp.add_parser("encrypt-index"); p.add_argument("--out", required=True); p.add_argument("--secret", required=True)
+    p.set_defaults(fn=cmd_encrypt_index)
+    p = sp.add_parser("info"); p.add_argument("--out", required=True); p.add_argument("--secret"); p.set_defaults(fn=cmd_info)
     a = ap.parse_args()
     a.fn(a)
 

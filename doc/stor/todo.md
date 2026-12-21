@@ -360,6 +360,23 @@ existing store.
    (5000 Mbit/s) have nothing on them. At 36 MB/s, reading 1.95 TB for the
    conversion takes about 15 hours however fast the code is; on a USB 3 port
    the disk itself should manage several times that.
+6g. **Encrypted index (2026-12-21).** New stores create `index.db` with SQLCipher
+   (`sqlcipher3`; `--plain-index` opts out). The key is BLAKE3 `derive_key`
+   of the master secret under its own context ("stor atomstore index key v1"),
+   given as a raw 256-bit key, so the one secret opens both the index and the
+   atoms. A file that does not start with the SQLite header is treated as
+   encrypted, so old plain stores still open. Every command that touches the
+   index takes `--secret` (needed only when the index is encrypted).
+   `encrypt-index --out D --secret F` converts a plain index with
+   `sqlcipher_export`, checks the schema and every table's row count, keeps
+   the old file as `index.db.plain`, and refuses if a journal is present.
+   Tested on x86 and built on p.local: new encrypted store (no file name
+   appears in `strings`), wrong secret refused, no secret refused with a clear
+   message, import, ls, info, stripe, scrub, addholder, move, check, finish
+   and verify all work on it; conversion of a plain store passes the checks.
+   Still plain: a holder's `holder.db` (roots and slots only, no names), and
+   the index inside any copy made before conversion. The index still needs an
+   off-site backup (encrypted snapshot stored on the holders); not built.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.
