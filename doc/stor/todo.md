@@ -178,9 +178,18 @@ existing store.
    mean for both, within run-to-run noise), so on a hard disk it does not
    speed reads; it is there for page-aligned FUSE and `sendfile` reads and
    for tidy ranges. The alignment cost on the whole catalog, with its many
-   tiny files, is not measured. Still to do: that measurement; test
-   resuming an interrupted import on a real store. The original text
-   follows.
+   tiny files, is not measured. Still to do: that measurement.
+   **Resume tested (2026-12-20)** on the same directory, with real SIGKILLs of the
+   importer: one crash, and then two crashes in a row followed by a finishing
+   run. Each resumed import skipped the files already committed and
+   finished; all 1,952 files read back with 0 bad; the index stayed
+   consistent (atom ids and slots contiguous, no duplicate roots, no extent
+   pointing at a missing atom). A crash leaves orphan atoms: atoms
+   committed whose file rows were still waiting on a later atom (one orphan
+   after the single crash; five after a crash during a large file), plus
+   the lost open atom, so the resumed stores had 3,511 and 3,516 atoms
+   against 3,510 for an uninterrupted import. A cleaner has to reclaim
+   them. The original text follows.
    **Original task:** Build
    the tables in [index-format.md](index-format.md), pack a sample directory
    of mixed sizes into 1 MiB atoms, write the extents, stripes and pieces,
