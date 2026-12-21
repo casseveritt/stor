@@ -400,6 +400,16 @@ existing store.
    its uncommitted atoms count as orphans (up to about 130). `scrub` and
    `verify` do not look for orphans; the cleaner that removes them is not
    built.
+6j. **Decisions on access (2026-12-21).** Only the node holds keys or plaintext;
+   holders see ciphertext only. Sharing is done by the node, outside the
+   storage system, so there are no per-consumer keys and no distributed
+   download for third parties (key-homomorphic re-encryption was considered
+   and dropped: too slow on 1 MiB atoms, and the recipient has the plaintext
+   anyway). "The node" may be several trusted hosts: a node root key signs a
+   certificate for each host's own key, holders verify the chain to the root,
+   and a host can be revoked alone; the root key can stay offline. Open: how
+   the master secret reaches those hosts. The prototype still relies on ssh
+   alone to authenticate callers to a holder.
 7. **Convert the archive.** Only after the sample passes. One read of the
    1.9 TB, resumable, with the old store kept until the new one has been
    verified file by file.
