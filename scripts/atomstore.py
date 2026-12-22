@@ -10,7 +10,7 @@ The old store is only read, never altered.
 
 Layout of an atom store directory (--out):
     index.db            the index (index-format.md tables) plus atom_map
-    segments/seg-NNNNN.dat   1024 slots of 1 MiB each
+    seg/NNNNN            1024 slots of 1 MiB each, name is the zero-padded hex segment number
 The master secret lives in a separate file (--secret), 32 random bytes in hex.
 A throwaway secret is created on first use. Do not rely on it for real data
 until recovery is built.
@@ -41,6 +41,7 @@ import concurrent.futures
 import json
 import os
 import queue
+import re
 import shlex
 import struct
 import subprocess
@@ -189,7 +190,7 @@ def migrate(db):
 
 
 def open_db(out, secret=None, plain=False):
-    os.makedirs(os.path.join(out, "segments"), exist_ok=True)
+    os.makedirs(os.path.join(out, "seg"), exist_ok=True)
     db = index_connect(out, secret, plain)
     cols = [r[1] for r in db.execute("pragma table_info(atom_map)")]
     if cols and "holder" not in cols:
@@ -217,7 +218,7 @@ class Segments:
     MAX_OPEN = 32
 
     def __init__(self, out):
-        self.dir = os.path.join(out, "segments")
+        self.dir = os.path.join(out, "seg")
         self.fds = collections.OrderedDict()  # seg -> fd, least recently used first
         self.dirty = set()
         self.lock = threading.Lock()
@@ -227,7 +228,7 @@ class Segments:
         if fd is not None:
             self.fds.move_to_end(seg)
             return fd
-        p = os.path.join(self.dir, "seg-%05d.dat" % seg)
+        p = os.path.join(self.dir, "%05x" % seg)
         fd = os.open(p, os.O_RDWR | (os.O_CREAT if create else 0), 0o644)
         self.fds[seg] = fd
         while len(self.fds) > self.MAX_OPEN:
@@ -283,7 +284,7 @@ class LocalHolder:
 
     def put(self, root, data, durable=True):
         if self.nxt is None:
-            os.makedirs(os.path.join(self.dir, "segments"), exist_ok=True)
+            os.makedirs(os.path.join(self.dir, "seg"), exist_ok=True)
             self.nxt = next_free_slot(self.db, self.hid)
         slot, self.nxt = self.nxt, self.nxt + 1
         self.segs.write(slot, data)
@@ -1072,7 +1073,7 @@ def cmd_mount(a):
 
 
 def drop_cache(out):
-    d = os.path.join(out, "segments")
+    d = os.path.join(out, "seg")
     for name in os.listdir(d):
         fd = os.open(os.path.join(d, name), os.O_RDONLY)
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
@@ -1239,7 +1240,7 @@ def cmd_stripe(a):
     # register the parity holder
     pdir = a.parity_dir if a.parity_dir.startswith("proc:") else os.path.abspath(a.parity_dir)
     if not pdir.startswith("proc:"):
-        os.makedirs(os.path.join(pdir, "segments"), exist_ok=True)
+        os.makedirs(os.path.join(pdir, "seg"), exist_ok=True)
     r = db.execute("select path, site from holders where id=?", (a.parity_site,)).fetchone()
     if r and (r[0] != pdir or r[1] != a.parity_site):
         sys.exit("holder %s already registered at %s" % (a.parity_site, r[0]))
@@ -1311,7 +1312,7 @@ def cmd_serve(a):
     native = b3native.available() and not a.no_native
     print("holder: %s proofs" % ("native C" if native else "pure-Python (slow)"), file=sys.stderr)
     d = os.path.abspath(a.dir)
-    os.makedirs(os.path.join(d, "segments"), exist_ok=True)
+    os.makedirs(os.path.join(d, "seg"), exist_ok=True)
     kp = os.path.join(d, "holder.key")
     if os.path.exists(kp):
         key = Ed25519PrivateKey.from_private_bytes(open(kp, "rb").read())
@@ -1834,13 +1835,13 @@ def slot_report(db, hid, base):
     Returns (referenced, orphans, orphan MiB, orphans past the last referenced slot, empty slots) or None if there are no segment files.
     Orphans are unreferenced slots below the end of a segment file that still hold data; while an
     import is running, its uncommitted atoms show up here."""
-    sdir = os.path.join(base, "segments")
+    sdir = os.path.join(base, "seg")
     if not os.path.isdir(sdir):
         return None
     sizes = {}
     for f in os.listdir(sdir):
-        if f.startswith("seg-") and f.endswith(".dat"):
-            sizes[int(f[4:9])] = os.path.getsize(os.path.join(sdir, f))
+        if re.fullmatch(r"[0-9a-f]{5}", f):
+            sizes[int(f, 16)] = os.path.getsize(os.path.join(sdir, f))
     if not sizes:
         return None
     end = max(seg * SLOTS_PER_SEG + (sz + ATOM - 1) // ATOM for seg, sz in sizes.items())
@@ -1865,7 +1866,7 @@ def slot_report(db, hid, base):
                     for fd in fds.values():
                         os.close(fd)
                     fds.clear()
-                fds[seg] = os.open(os.path.join(sdir, "seg-%05d.dat" % seg), os.O_RDONLY)
+                fds[seg] = os.open(os.path.join(sdir, "%05x" % seg), os.O_RDONLY)
             try:
                 off = os.lseek(fds[seg], s * ATOM, os.SEEK_DATA)
             except OSError:  # ENXIO: no data at or after this offset

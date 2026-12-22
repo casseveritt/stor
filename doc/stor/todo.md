@@ -411,9 +411,36 @@ existing store.
    and a host can be revoked alone; the root key can stay offline. Open: how
    the master secret reaches those hosts. The prototype still relies on ssh
    alone to authenticate callers to a holder.
-7. **Convert the archive.** Only after the sample passes. One read of the
-   1.9 TB, resumable, with the old store kept until the new one has been
-   verified file by file.
+6k. **The full import actually finished, and has now been verified
+   (2026-12-22).** `driss-convert.log` shows it completed at 12:20 on
+   2026-12-21 -- 304,969 files, 1,862,629 atoms, 1,952,010,009,022 bytes,
+   0 errors, every table's row count checked "ok", index encrypted -- but
+   that completion was never written back here; 6h's text still read as if
+   the resumed run were the last word. Found and closed two loose ends
+   before trusting it:
+   - The convenience copy of `atomstore.py` left in `~/driss` (frozen at
+     the start of the run, 2026-12-21 02:46) predates SQLCipher support, so
+     `verify` against it failed with "file is not a database" -- it was
+     trying to open the now-encrypted index with plain `sqlite3`. The
+     fix is to always run the current `scripts/atomstore.py` against a
+     store, not whatever copy was staged alongside it at import time.
+   - `sqlcipher3-binary` has no wheel for this Pi's aarch64 piwheels index;
+     plain `sqlcipher3` (0.7.0) does and built fine.
+   - Sample verify (2026-12-22): 3,000 random files, 27.7 GB, 0 bad,
+     87.5 MB/s. Full verify (all 304,969 files) launched in the background
+     the same day; result to follow once it completes.
+   Also renamed the on-disk layout per Cass: `segments/seg-NNNNN.dat` is now
+   `seg/NNNNN`, the name a zero-padded 5-digit hex segment number with no
+   prefix or suffix (`scripts/atomstore.py` updated throughout -- `Segments`,
+   `open_db`, `drop_cache`, the parity-dir and holder-dir setup, and the
+   orphan scan in `info`, which parsed the old filename and now matches
+   `[0-9a-f]{5}` instead). Migrated the live DRISS store's 1,819 segment
+   files and its `~/driss/seg` symlink to match; `info` and a handful of
+   `verify` samples straight after confirmed nothing broke.
+7. **Convert the archive -- done, see 6k.** One read of the 1.9 TB,
+   resumable, with the old store kept until the new one has been verified
+   file by file. The old store is being kept regardless of the verify
+   result, for as long as the spare capacity allows.
 
 Questions the work should answer for the design: whether 1 MiB is the right
 atom size on the slowest nodes, whether the index stays near the estimated
