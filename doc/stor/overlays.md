@@ -1,10 +1,12 @@
 # Backup overlays
 
 Status, 2026-12-22: agreed in outline. A first cut is in `scripts/overlay.py`:
-k = 1, one holder per overlay, `init`, `sync`, `status`, `verify` (reads only
-from the holder) and `challenge`. It keeps the atom content hashes in the
+any k, several holders per overlay, `init`, `sync`, `status`, `verify`
+(rebuilds from holders only) and `challenge`. For k >= 2, groups are atoms
+g*k to g*k+k-1 (a missing member counts as zeros) and each holder keeps one
+parity position. It keeps the atom content hashes in the
 ledger (so the base is unchanged), valid while the base atom's root is. Not
-built: k >= 2, several holders per overlay, scheduled syncs, restoring files
+built: regrouping when a member of a group dies, scheduled syncs, restoring files
 from the holder, and atom numbers that are never reused. Points marked **open**
 have not been decided.
 

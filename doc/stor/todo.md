@@ -461,6 +461,14 @@ existing store.
    day (log `~/driss-home.log` on p.local, script `~/stor-tools/home-backup.sh`,
    which copies the encrypted index and ledger to the holder afterwards). Not
    done: restricting the node's ssh key on r.local to the holder program.
+6n. **Offsite overlay, {2,4} (2026-12-22).** `offsite` puts one parity piece of
+   every pair of atoms on log (Austin) and one on strk (Starkville), in
+   `/stor0/driss-holder`: 931,139 pieces, 976 GB on each. p.local holds the
+   data, so any one site can be lost; without p.local both are needed. A 500
+   group trial rebuilt 100 files from log and strk alone, 0 bad. The full
+   seeding started 22:08 at 18 MB/s per holder, about 15 hours (log
+   `~/driss-offsite.log`, script `~/stor-tools/offsite-backup.sh`, which
+   retries and then copies the encrypted index and ledger to both holders).
 7. **Convert the archive -- done, see 6k.** One read of the 1.9 TB,
    resumable, with the old store kept until the new one has been verified
    file by file. The old store is being kept regardless of the verify
