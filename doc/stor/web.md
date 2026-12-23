@@ -1,7 +1,8 @@
 # Web interface
 
 `scripts/storweb.py` serves an atom store to browsers: browse folders, search
-names and paths, view, and download. It is read-only; upload is not built. It
+names and paths, view, and download. In the viewer, the left and right arrow keys move to the previous and next
+viewable file in the list. It is read-only; upload is not built. It
 runs on the node, because it needs the master secret. It reads the store
 directly, so it needs no FUSE mount.
 

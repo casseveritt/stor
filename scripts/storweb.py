@@ -298,23 +298,45 @@ async function api(url) {
 const kindOf = path => Object.keys(kinds).find(k => kinds[k].test(path));
 // The file in the viewer, and the address to return to when it closes.
 let shown = null, back = '#/';
+// The viewable files of the current list, in the order shown, for the arrow keys.
+let viewable = [];
 
-function view(path, kind, from) {
-  const src = '/file?path=' + enc(path);
-  const node = el(kind, {src});
+function fill(path) {
+  const kind = kindOf(path), node = el(kind, {src: '/file?path=' + enc(path)});
   if (kind === 'video' || kind === 'audio') node.controls = node.autoplay = true;
-  $('body').replaceChildren(el('p', {textContent: path}), node);
-  $('view').showModal();
+  const i = viewable.indexOf(path);
+  const count = i < 0 ? '' : '  (' + (i + 1) + ' of ' + viewable.length + ')';
+  $('body').replaceChildren(el('p', {textContent: path + count}), node);
   shown = path;
+}
+
+function step(by) {
+  const i = viewable.indexOf(shown), next = i < 0 ? undefined : viewable[i + by];
+  if (next === undefined) return;
+  fill(next);
+  // Replace, so Back still leaves the viewer in one press.
+  history.replaceState(null, '', hashFor(next));
+}
+
+document.addEventListener('keydown', e => {
+  if (!$('view').open || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const by = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+  if (by) { e.preventDefault(); step(by); }
+}, true);
+
+function view(path, from) {
+  fill(path);
+  $('view').showModal();
   back = from !== undefined ? from : location.hash || '#/';
   if (from === undefined) history.pushState(null, '', hashFor(path));
+  else history.replaceState(null, '', hashFor(path));
 }
 
 function row(label, path, bytes) {
   const li = el('li'), a = el('a', {className: 'name', textContent: label});
   const kind = kindOf(path);
   a.href = '/file?download=1&path=' + enc(path);
-  if (kind) a.onclick = e => { e.preventDefault(); view(path, kind); };
+  if (kind) a.onclick = e => { e.preventDefault(); view(path); };
   li.append(a, el('small', {textContent: size(bytes)}),
     el('a', {textContent: 'Download', href: '/file?download=1&path=' + enc(path)}));
   return li;
@@ -344,18 +366,20 @@ async function show() {
     $('crumbs').replaceChildren();
     $('note').textContent = data.more ? 'Showing the first ' + data.results.length + ' matches.'
       : data.results.length + ' matches';
+    viewable = data.results.map(r => r.path).filter(kindOf);
     $('list').replaceChildren(...data.results.map(r => row(r.path, r.path, r.size)));
     return;
   }
   crumbs(data.path);
   const base = data.path ? data.path + '/' : '';
+  viewable = data.files.map(f => base + f.name).filter(kindOf);
   $('list').replaceChildren(
     ...data.dirs.map(d => { const li = el('li');
       li.append(el('a', {className: 'name', textContent: d + '/', href: hashFor(base + d)})); return li; }),
     ...data.files.map(f => row(f.name, base + f.name, f.size)));
   if (data.open) {
-    const file = base + data.open, kind = kindOf(file);
-    if (kind) view(file, kind, hashFor(data.path));
+    const file = base + data.open;
+    if (kindOf(file)) view(file, hashFor(data.path));
     else $('note').replaceChildren(el('a', {textContent: 'Download ' + data.open,
       href: '/file?download=1&path=' + enc(file)}));
   }
@@ -368,6 +392,8 @@ window.onhashchange = () => {
     const closingOnly = location.hash === back;
     shown = null;
     $('view').close();
+    // Now, not on the close event, so that nothing goes on playing.
+    $('body').replaceChildren();
     if (closingOnly) return;
   }
   $('q').value = '';
