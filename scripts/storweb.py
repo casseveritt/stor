@@ -263,13 +263,17 @@ PAGE = """<!doctype html>
  dialog{width:min(95vw,70rem);height:90vh;padding:.5rem}
  dialog img,dialog video{max-width:100%;max-height:80vh;display:block;margin:auto}
  dialog iframe{width:100%;height:80vh;border:0;background:#fff}
+ dialog form{display:flex;gap:.5rem} dialog button{font:inherit;min-width:3rem;min-height:2.5rem}
+ #prev{margin-left:auto} #body p{word-break:break-all}
 </style>
 <header><b>stor</b><input id="q" type="search" placeholder="Search names and folders" hidden>
 <form method="post" action="/logout" id="out" hidden><button>Sign out</button></form></header>
 <p id="login" hidden>A private family file archive, for invited people.
 <a href="/auth/start">Sign in with Google</a> &middot; <a href="/privacy">Privacy</a></p>
 <nav id="crumbs"></nav><p id="note"></p><ul id="list"></ul>
-<dialog id="view"><form method="dialog"><button>Close</button></form><div id="body"></div></dialog>
+<dialog id="view"><form method="dialog"><button>Close</button>
+<button type="button" id="prev" aria-label="Previous file">&lsaquo;</button>
+<button type="button" id="next" aria-label="Next file">&rsaquo;</button></form><div id="body"></div></dialog>
 <script src="/app.js"></script>
 """
 
@@ -307,6 +311,8 @@ function fill(path) {
   const i = viewable.indexOf(path);
   const count = i < 0 ? '' : '  (' + (i + 1) + ' of ' + viewable.length + ')';
   $('body').replaceChildren(el('p', {textContent: path + count}), node);
+  $('prev').disabled = i <= 0;
+  $('next').disabled = i < 0 || i >= viewable.length - 1;
   shown = path;
 }
 
@@ -323,6 +329,23 @@ document.addEventListener('keydown', e => {
   const by = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
   if (by) { e.preventDefault(); step(by); }
 }, true);
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+
+// Swiping a photo. Not video or audio, whose sliders are dragged sideways, and not while
+// zoomed in, when a sideways drag moves around the picture.
+let touch = null;
+$('body').addEventListener('touchstart', e => {
+  const zoomed = window.visualViewport && window.visualViewport.scale > 1.05;
+  touch = e.touches.length === 1 && e.target.tagName === 'IMG' && !zoomed
+    ? {x: e.touches[0].clientX, y: e.touches[0].clientY} : null;
+}, {passive: true});
+$('body').addEventListener('touchend', e => {
+  if (!touch) return;
+  const dx = e.changedTouches[0].clientX - touch.x, dy = e.changedTouches[0].clientY - touch.y;
+  touch = null;
+  if (Math.abs(dx) > 50 && Math.abs(dx) > 1.5 * Math.abs(dy)) step(dx < 0 ? 1 : -1);
+}, {passive: true});
 
 function view(path, from) {
   fill(path);
