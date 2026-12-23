@@ -1,7 +1,12 @@
-# Backup overlays (design, not built)
+# Backup overlays
 
-Status, 2026-12-22: agreed in outline, nothing implemented. Points marked
-**open** have not been decided.
+Status, 2026-12-22: agreed in outline. A first cut is in `scripts/overlay.py`:
+k = 1, one holder per overlay, `init`, `sync`, `status`, `verify` (reads only
+from the holder) and `challenge`. It keeps the atom content hashes in the
+ledger (so the base is unchanged), valid while the base atom's root is. Not
+built: k >= 2, several holders per overlay, scheduled syncs, restoring files
+from the holder, and atom numbers that are never reused. Points marked **open**
+have not been decided.
 
 A node's base store holds every file as {k,n} = {1,1}: one copy, on the node.
 Backups are *overlays* on that base. An overlay refers to base atoms and keeps
@@ -81,7 +86,8 @@ tie.
 A dead atom stays on holders for a while before it is deleted, so an accidental
 delete or ransomware on the node does not spread on the next `sync`.
 The period is 90 days, with earlier deletion only on request (decided
-2026-12-22).
+2026-12-22). The holder enforces it (`holder-protocol.md`), so a node that has
+been taken over cannot delete backups through the protocol.
 
 ## Repacking
 

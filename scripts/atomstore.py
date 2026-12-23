@@ -1308,7 +1308,11 @@ def punch_hole(fd, off, length):
 def cmd_serve(a):
     """A holder process: stores atoms by root and answers get, has, put, delete and
     challenge over stdin/stdout. Run it directly, or as `ssh host ... serve --dir D`;
-    ssh then does the authenticating. It never sees a key or a plaintext byte."""
+    ssh then does the authenticating. It never sees a key or a plaintext byte.
+
+    A delete only marks an atom. The holder keeps serving it and releases it after the hold
+    period: DIR/hold_days, 90 if there is no such file. There is deliberately no command-line
+    option or protocol request for this, so whoever asks for a delete cannot shorten it."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization as ser
     import reciprocal_challenge as rc, blake3_tree as bt
@@ -1328,7 +1332,11 @@ def cmd_serve(a):
     pub = key.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw).hex()
     db = sqlite3.connect(os.path.join(d, "holder.db"))
     db.execute("create table if not exists atom_map (root TEXT PRIMARY KEY, seg INTEGER NOT NULL, slot INTEGER NOT NULL)")
+    if "deleted" not in [r[1] for r in db.execute("pragma table_info(atom_map)")]:
+        db.execute("alter table atom_map add column deleted INTEGER")  # when a delete was asked for
     db.commit()
+    hf = os.path.join(d, "hold_days")
+    hold = float(open(hf).read()) if os.path.exists(hf) else 90.0
     segs = Segments(d)
     r = db.execute("select max(seg * ? + slot) from atom_map", (SLOTS_PER_SEG,)).fetchone()[0]
     nxt = 0 if r is None else r + 1
@@ -1338,6 +1346,21 @@ def cmd_serve(a):
     quota = a.quota_gb * 10**9 if a.quota_gb else None
     dirty = False
     puts = 0
+    count = db.execute("select count(*) from atom_map").fetchone()[0]
+
+    def purge():
+        """Release atoms whose hold has run out."""
+        nonlocal count
+        gone = db.execute("select root, seg, slot from atom_map where deleted is not null and deleted <= ?",
+                          (int(time.time() - hold * 86400),)).fetchall()
+        for root, seg, slot in gone:
+            db.execute("delete from atom_map where root=?", (root,))
+        db.commit()
+        for root, seg, slot in gone:
+            segs.punch(seg, slot)
+        count -= len(gone)
+
+    purge()
 
     def loc_of(root):
         return db.execute("select seg, slot from atom_map where root=?", (root,)).fetchone()
@@ -1352,9 +1375,10 @@ def cmd_serve(a):
             if op == "hello":
                 out.update(proto=PROTO, pubkey=pub, native=native)
             elif op == "stat":
-                n = db.execute("select count(*) from atom_map").fetchone()[0]
+                held = db.execute("select count(*) from atom_map where deleted is not null").fetchone()[0]
                 vs = os.statvfs(d)
-                out.update(count=n, bytes=n * ATOM, free=vs.f_bavail * vs.f_frsize)
+                out.update(count=count, bytes=count * ATOM, free=vs.f_bavail * vs.f_frsize,
+                           held=held, hold_days=hold)
             elif op == "has":
                 out["have"] = [loc_of(x) is not None for x in hdr["roots"]]
             elif op == "put":
@@ -1363,14 +1387,20 @@ def cmd_serve(a):
                     raise ValueError("an atom is exactly %d bytes" % ATOM)
                 if blake3.blake3(body).hexdigest() != root:
                     raise ValueError("root mismatch: refusing to store what does not match its name")
-                if loc_of(root) is None:
-                    if quota is not None:
-                        n = db.execute("select count(*) from atom_map").fetchone()[0]
-                        if (n + 1) * ATOM > quota:
-                            raise ValueError("quota reached")
+                if loc_of(root) is not None:  # already here; wanted again, so no longer to be released
+                    db.execute("update atom_map set deleted=null where root=?", (root,))
+                    if hdr.get("durable", True):
+                        db.commit()
+                    else:
+                        dirty = True
+                else:
+                    if quota is not None and (count + 1) * ATOM > quota:
+                        raise ValueError("quota reached")
                     segs.write(nxt, body)
-                    db.execute("insert into atom_map values (?,?,?)", (root, nxt // SLOTS_PER_SEG, nxt % SLOTS_PER_SEG))
+                    db.execute("insert into atom_map (root, seg, slot) values (?,?,?)",
+                               (root, nxt // SLOTS_PER_SEG, nxt % SLOTS_PER_SEG))
                     nxt += 1
+                    count += 1
                     if hdr.get("durable", True):
                         segs.sync()  # durable before we say yes
                         db.commit()
@@ -1383,17 +1413,16 @@ def cmd_serve(a):
                 segs.sync()
                 db.commit()
                 dirty = False
+                purge()
             elif op == "get":
                 loc = loc_of(hdr["root"])
                 if loc is None:
                     raise KeyError("not stored")
                 payload = segs.read(*loc)
             elif op == "delete":
-                loc = loc_of(hdr["root"])
-                if loc is not None:
-                    db.execute("delete from atom_map where root=?", (hdr["root"],))
-                    db.commit()
-                    segs.punch(loc[0], loc[1])
+                db.execute("update atom_map set deleted=? where root=? and deleted is null",
+                           (int(time.time()), hdr["root"]))
+                db.commit()
             elif op == "challenge":
                 loc = loc_of(hdr["root"])
                 if loc is None:

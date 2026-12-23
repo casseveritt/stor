@@ -24,12 +24,25 @@ case ssh does the authenticating and encrypting, so the prototype adds neither.
 | put | root, durable (default true) | one atom (1 MiB) | ok. Refused unless the BLAKE3 root of the payload equals `root`. With `durable` it is fsynced and committed before the reply; without, it counts as stored only after the next `sync`. Idempotent. |
 | sync | | | ok, once every put since the last sync is durable |
 | get | root | | the atom |
-| delete | root | | ok; the slot's disk space is released |
+| delete | root | | ok; the atom is only marked, and released after the holder's hold period |
 | challenge | root, chunk index, nonce | | signed proof: the chunk plus the sibling path to the root |
 
 A holder refuses a put whose bytes do not match their name, and a put that is
 not exactly one atom. It keeps its own map from root to (segment, slot); the
 owner's index does not mirror it.
+
+## Delete and the hold period
+
+A `delete` marks an atom. The holder goes on serving and proving it, and releases
+its space once the hold period has passed (at startup and after a `sync`). A
+`put` of a marked atom clears the mark. The period is `DIR/hold_days` at the
+holder, 90 if the file is absent. No request or command-line option changes it,
+so a node, or whoever has taken one over, cannot shorten it.
+
+That holds only if the node cannot reach the holder's files some other way. Its
+ssh key should be allowed to run the holder program and nothing else (a forced
+command in `authorized_keys`, ideally under a separate account). The prototype
+does not set this up.
 
 ## Trust
 
