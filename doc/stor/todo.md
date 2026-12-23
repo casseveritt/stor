@@ -473,6 +473,11 @@ existing store.
    for 630,091 atoms (identical atoms are stored once). 1,000 sampled files
    (9.7 GB) rebuilt from r.local alone, 0 bad; 1,000 challenges passed. Not a
    full verify.
+6p. **`offsite` overlay complete (2026-12-23 13:49).** Seeding ended with exit
+   0 after 56,443 s (17.3 MB/s per holder), and the index and ledger snapshots
+   were copied to log and strk. All 304,968 selected files can be rebuilt from
+   log and strk alone; 1,000 sampled files (5.2 GB) were, 0 bad, at 3.7 MB/s.
+   2,000 challenges passed. Not a full verify.
 7. **Convert the archive -- done, see 6k.** One read of the 1.9 TB,
    resumable, with the old store kept until the new one has been verified
    file by file. The old store is being kept regardless of the verify
