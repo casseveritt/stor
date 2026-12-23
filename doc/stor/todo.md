@@ -451,6 +451,16 @@ existing store.
    are kept in their own ledgers over a base store that stays {1,1} and keeps
    changing. Not built. It needs a content hash per atom and atom numbers that
    are never reused, and a test of multi-extent files before any repacker.
+6m. **First overlay, `home` (2026-12-22).** The holder now keeps deleted atoms
+   for its own hold period (90 days), and `scripts/overlay.py` does a k = 1
+   overlay. `home` puts 630,091 atoms (660.7 GB: everything but the large media
+   folders, DVD rips, torrents and installers) on a holder on r.local
+   (`~/driss-holder`, 700 GB quota), over ssh from p.local. A 3,000 atom trial
+   ran at 46 MB/s; 100 files read back from the holder alone and 100 challenges
+   passed; the base index was unchanged. The full deposit was started the same
+   day (log `~/driss-home.log` on p.local, script `~/stor-tools/home-backup.sh`,
+   which copies the encrypted index and ledger to the holder afterwards). Not
+   done: restricting the node's ssh key on r.local to the holder program.
 7. **Convert the archive -- done, see 6k.** One read of the 1.9 TB,
    resumable, with the old store kept until the new one has been verified
    file by file. The old store is being kept regardless of the verify
