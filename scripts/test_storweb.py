@@ -104,7 +104,7 @@ def main():
         return req("/auth/callback?code=%s&state=%s" % (code, state or sent), cookie)
 
     q = urllib.parse.quote
-    assert req("/")[0] == 200 and req("/app.js")[0] == 200
+    assert req("/")[0] == 200 and req("/app.js")[0] == 200 and b"email" in req("/privacy")[2]
     for p in ("/api/list", "/api/search?q=a", "/file?path=family/notes.txt"):
         assert req(p)[0] == 401, p
         assert req(p, storweb.SESSION_COOKIE + "=made-up")[0] == 401, p

@@ -23,7 +23,10 @@ directly, so it needs no FUSE mount.
 
 1. In the Google Cloud console, create a project.
 2. Set up the OAuth consent screen: external audience, only the `openid` and
-   `email` scopes, and publish it (or list each user as a test user).
+   `email` scopes, and publish it (or list each user as a test user). If the
+   form asks for links, the home page is `https://HOST[:PORT]/`, the privacy
+   policy is `/privacy` on the same site, and the authorized domain is the
+   registered domain. Add no logo, which would need Google's review.
 3. Create credentials, "OAuth client ID", type "Web application", with the
    redirect URI `https://HOST[:PORT]/auth/callback`.
 4. Download the client JSON to the node and `chmod 600` it. Do not commit it.

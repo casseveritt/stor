@@ -261,7 +261,8 @@ PAGE = """<!doctype html>
 </style>
 <header><b>stor</b><input id="q" type="search" placeholder="Search names and folders" hidden>
 <form method="post" action="/logout" id="out" hidden><button>Sign out</button></form></header>
-<p id="login" hidden><a href="/auth/start">Sign in with Google</a></p>
+<p id="login" hidden>A private family file archive, for invited people.
+<a href="/auth/start">Sign in with Google</a> &middot; <a href="/privacy">Privacy</a></p>
 <nav id="crumbs"></nav><p id="note"></p><ul id="list"></ul>
 <dialog id="view"><form method="dialog"><button>Close</button></form><div id="body"></div></dialog>
 <script src="/app.js"></script>
@@ -344,6 +345,22 @@ $('view').onclose = () => $('body').replaceChildren();
 show();
 """
 
+PRIVACY = """<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stor: privacy</title>
+<body style="font:16px system-ui,sans-serif;max-width:40rem;margin:auto;padding:1rem">
+<h1>Privacy</h1>
+<p>stor is a private file archive run by one household for people its operator has invited.</p>
+<p>When you sign in with Google, stor receives your email address and uses it only to decide
+whether you have access and to which folders. It asks Google for nothing else and does not
+keep Google's access token.</p>
+<p>stor stores the email addresses of invited people, the folders they may read, and records of
+signed-in sessions. Its log records request times and addresses of pages, and the email address
+of an account that was refused. It uses cookies only to sign you in and keep you signed in.</p>
+<p>Nothing is sold or shared with anyone. Ask the operator to remove your account.</p>
+<p><a href="/">Back</a></p>
+"""
+
 PAGE_CSP = ("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; "
             "media-src 'self'; frame-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'")
 
@@ -398,6 +415,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/":
             return self.reply(200, PAGE.encode(), "text/html; charset=utf-8",
                               [("Content-Security-Policy", PAGE_CSP)])
+        if url.path == "/privacy":
+            return self.reply(200, PRIVACY.encode(), "text/html; charset=utf-8",
+                              [("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")])
         if url.path == "/app.js":
             return self.reply(200, SCRIPT.encode(), "text/javascript; charset=utf-8")
         if url.path == "/auth/start":
