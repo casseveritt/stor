@@ -935,7 +935,7 @@ def cmd_verify(a):
         import random
         rows = random.sample(rows, min(a.sample, len(rows)))
     bad, t0, nb = 0, time.time(), 0
-    for b3, size in rows:
+    for i, (b3, size) in enumerate(rows):
         n = 0
         try:
             for piece in rd.read_file(b3):
@@ -943,14 +943,18 @@ def cmd_verify(a):
             ok = rd.last == b3 and n == size
         except IOError as e:
             ok = False
-            print("UNREADABLE", b3, e, file=sys.stderr)
+            print("UNREADABLE", b3, e, file=sys.stderr, flush=True)
         nb += n
         if not ok:
             bad += 1
-            print("BAD", b3, file=sys.stderr)
+            print("BAD", b3, file=sys.stderr, flush=True)
+        if (i + 1) % 500 == 0:
+            dt = time.time() - t0
+            print("%d/%d files, %d bytes, %.0f s (%.1f MB/s); bad so far: %d" % (
+                i + 1, len(rows), nb, dt, nb / 1e6 / max(dt, 1e-9), bad), file=sys.stderr, flush=True)
     dt = time.time() - t0
     print("verified %d files (%d bytes) in %.1f s (%.1f MB/s); bad: %d; stripes rebuilt from parity: %d" % (
-        len(rows), nb, dt, nb / 1e6 / max(dt, 1e-9), bad, rd.degraded))
+        len(rows), nb, dt, nb / 1e6 / max(dt, 1e-9), bad, rd.degraded), flush=True)
     sys.exit(1 if bad else 0)
 
 
