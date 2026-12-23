@@ -27,7 +27,7 @@ import blake3
 import atomstore as A
 
 SALT_CONTEXT = "stor atomstore overlay salt v1"
-BATCH = 64  # atoms per holder sync and ledger commit
+BATCH = 256  # atoms per holder sync and ledger commit; each sync stalls the pipeline
 
 SCHEMA = """
 create table if not exists holders (id TEXT PRIMARY KEY, pubkey TEXT);
@@ -180,7 +180,7 @@ def cmd_sync(a):
         x, content, piece = item
         if piece:
             root, salt, ct = piece
-            h.put(root, ct, durable=False)
+            h.put_nowait(root, ct)
             pend_pieces.append((content, root, salt))
             sent += 1
         pend_atoms.append((x, roots[x], content))

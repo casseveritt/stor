@@ -353,6 +353,7 @@ class RemoteHolder:
     so a down holder looks like a missing piece, and the stripe is read from the others."""
 
     remote = True
+    WINDOW = 16  # puts in flight before waiting for a reply
 
     def __init__(self, db, hid, spec, pubkey):
         self.db, self.hid, self.spec, self.pubkey = db, hid, spec, pubkey
@@ -360,6 +361,7 @@ class RemoteHolder:
         self.dead = None
         self.unsynced = False
         self.lost_batch = False
+        self.outstanding = 0  # puts sent whose replies have not been read
 
     def connect(self):
         if self.dead:
@@ -398,8 +400,42 @@ class RemoteHolder:
             raise IOError("holder %s: %s" % (self.hid, hdr.get("err")))
         return hdr, body
 
+    def put_nowait(self, root, data):
+        """A non-durable put that does not wait for its reply, so several are on the wire at
+        once. A refusal or a broken connection surfaces on a later call, at the latest in
+        sync(), so as before nothing counts as stored until sync() returns."""
+        self.connect()
+        try:
+            send_frame(self.p.stdin, dict(op="put", root=root, durable=False), data)
+        except (OSError, ValueError) as e:
+            self._abandon("holder %s: %s" % (self.hid, e))
+        self.outstanding += 1
+        self.unsynced = True
+        while self.outstanding >= self.WINDOW:
+            self._reap()
+
+    def _reap(self):
+        """Read the reply to the oldest put in flight."""
+        try:
+            hdr, _ = recv_frame(self.p.stdout)
+        except (OSError, ValueError) as e:
+            self._abandon("holder %s: %s" % (self.hid, e))
+        if hdr is None:
+            self._abandon("holder %s closed the connection" % self.hid)
+        if not hdr.get("ok"):
+            self._abandon("holder %s: %s" % (self.hid, hdr.get("err")))
+        self.outstanding -= 1
+
+    def _abandon(self, why):
+        """A put in the pipeline failed: the batch is lost and replies no longer line up."""
+        self.lost_batch = True
+        self.dead = why
+        raise IOError(why)
+
     def call(self, op, payload=b"", **kw):
         self.connect()
+        while self.outstanding:
+            self._reap()  # replies come in order, so the earlier ones first
         try:
             return self._call(op, payload, **kw)
         except IOError:
