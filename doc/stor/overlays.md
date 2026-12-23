@@ -1,7 +1,7 @@
 # Backup overlays (design, not built)
 
 Status, 2026-12-22: agreed in outline, nothing implemented. Points marked
-**proposal** or **open** have not been confirmed.
+**open** have not been decided.
 
 A node's base store holds every file as {k,n} = {1,1}: one copy, on the node.
 Backups are *overlays* on that base. An overlay refers to base atoms and keeps
@@ -80,7 +80,8 @@ tie.
 
 A dead atom stays on holders for a while before it is deleted, so an accidental
 delete or ransomware on the node does not spread on the next `sync`.
-**Proposal:** 90 days, with earlier deletion only on request.
+The period is 90 days, with earlier deletion only on request (decided
+2026-12-22).
 
 ## Repacking
 
