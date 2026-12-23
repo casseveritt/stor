@@ -128,6 +128,9 @@ def main():
         assert req("/api/list?path=" + q(p), me)[0] == 404, p
     for p in ("private/tax.pdf", "familyx/other.txt", "family/../private/tax.pdf", "nope"):
         assert req("/file?path=" + q(p), me)[0] == 404, p
+    linked = json.loads(req("/api/list?path=" + q("family/photos/a b.jpg"), me)[2])
+    assert linked["path"] == "family/photos" and linked["open"] == "a b.jpg", linked
+    assert req("/api/list?path=private/tax.pdf", me)[0] == 404
     found = [r["path"] for r in json.loads(req("/api/search?q=txt", me)[2])["results"]]
     assert found == ["family/empty.txt", "family/notes.txt"], found
     assert json.loads(req("/api/search?q=tax", me)[2])["results"] == []

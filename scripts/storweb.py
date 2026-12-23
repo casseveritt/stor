@@ -163,7 +163,12 @@ class Store:
             self.files["/".join(parts)] = (b3, size)
 
     def list(self, path, folders):
-        """The entries of a folder that this user may know about, or None."""
+        """The entries of a folder that this user may know about, or None. A file's path
+        gives its folder's entries, with the file's name as "open"."""
+        if path not in self.dirs and path in self.files and any(within(path, f) for f in folders):
+            parent, _, name = path.rpartition("/")
+            listing = self.list(parent, folders)
+            return listing and dict(listing, open=name)
         if path not in self.dirs:
             return None
         subdirs, names = self.dirs[path]
@@ -281,7 +286,8 @@ const kinds = {img: /\.(jpe?g|png|gif|webp|bmp)$/i, video: /\.(mp4|m4v|mov|webm)
 
 async function api(url) {
   const r = await fetch(url);
-  if (r.status === 401) { $('login').hidden = false; $('q').hidden = $('out').hidden = true;
+  if (r.status === 401) { if (location.hash) sessionStorage.setItem('next', location.hash);
+    $('login').hidden = false; $('q').hidden = $('out').hidden = true;
     $('list').replaceChildren(); $('crumbs').replaceChildren(); return null; }
   $('q').hidden = $('out').hidden = false;
   if (!r.ok) { $('note').textContent = r.status === 404 ? 'No such folder.' : 'Error ' + r.status;
@@ -289,17 +295,24 @@ async function api(url) {
   return r.json();
 }
 
-function view(path, kind) {
+const kindOf = path => Object.keys(kinds).find(k => kinds[k].test(path));
+// The file in the viewer, and the address to return to when it closes.
+let shown = null, back = '#/';
+
+function view(path, kind, from) {
   const src = '/file?path=' + enc(path);
   const node = el(kind, {src});
   if (kind === 'video' || kind === 'audio') node.controls = node.autoplay = true;
   $('body').replaceChildren(el('p', {textContent: path}), node);
   $('view').showModal();
+  shown = path;
+  back = from !== undefined ? from : location.hash || '#/';
+  if (from === undefined) history.pushState(null, '', hashFor(path));
 }
 
 function row(label, path, bytes) {
   const li = el('li'), a = el('a', {className: 'name', textContent: label});
-  const kind = Object.keys(kinds).find(k => kinds[k].test(path));
+  const kind = kindOf(path);
   a.href = '/file?download=1&path=' + enc(path);
   if (kind) a.onclick = e => { e.preventDefault(); view(path, kind); };
   li.append(a, el('small', {textContent: size(bytes)}),
@@ -318,10 +331,14 @@ function crumbs(path) {
 let latest = 0;
 async function show() {
   const mine = ++latest, q = $('q').value.trim();
-  const path = location.hash.slice(2).split('/').map(decodeURIComponent).join('/');
+  const path = location.hash.slice(2).split('/').map(part => {
+    try { return decodeURIComponent(part); } catch (e) { return part; } }).join('/');
   const data = await api(q ? '/api/search?q=' + enc(q) : '/api/list?path=' + enc(path));
   if (!data || mine !== latest) return;
   $('login').hidden = true;
+  const next = sessionStorage.getItem('next');
+  sessionStorage.removeItem('next');
+  if (next && !location.hash) { location.hash = next; return; }
   $('note').textContent = '';
   if (q) {
     $('crumbs').replaceChildren();
@@ -336,12 +353,32 @@ async function show() {
     ...data.dirs.map(d => { const li = el('li');
       li.append(el('a', {className: 'name', textContent: d + '/', href: hashFor(base + d)})); return li; }),
     ...data.files.map(f => row(f.name, base + f.name, f.size)));
+  if (data.open) {
+    const file = base + data.open, kind = kindOf(file);
+    if (kind) view(file, kind, hashFor(data.path));
+    else $('note').replaceChildren(el('a', {textContent: 'Download ' + data.open,
+      href: '/file?download=1&path=' + enc(file)}));
+  }
 }
 
 let timer;
 $('q').oninput = () => { clearTimeout(timer); timer = setTimeout(show, 300); };
-window.onhashchange = () => { $('q').value = ''; show(); };
-$('view').onclose = () => $('body').replaceChildren();
+window.onhashchange = () => {
+  if (shown) {
+    const closingOnly = location.hash === back;
+    shown = null;
+    $('view').close();
+    if (closingOnly) return;
+  }
+  $('q').value = '';
+  show();
+};
+$('view').onclose = () => {
+  if ($('view').open) return;
+  $('body').replaceChildren();
+  if (shown && location.hash === hashFor(shown)) history.replaceState(null, '', back);
+  shown = null;
+};
 show();
 """
 
