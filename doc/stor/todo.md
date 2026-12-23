@@ -469,6 +469,10 @@ existing store.
    seeding started 22:08 at 18 MB/s per holder, about 15 hours (log
    `~/driss-offsite.log`, script `~/stor-tools/offsite-backup.sh`, which
    retries and then copies the encrypted index and ledger to both holders).
+6o. **`home` overlay complete (2026-12-23 01:30).** r.local holds 627,655 pieces
+   for 630,091 atoms (identical atoms are stored once). 1,000 sampled files
+   (9.7 GB) rebuilt from r.local alone, 0 bad; 1,000 challenges passed. Not a
+   full verify.
 7. **Convert the archive -- done, see 6k.** One read of the 1.9 TB,
    resumable, with the old store kept until the new one has been verified
    file by file. The old store is being kept regardless of the verify
