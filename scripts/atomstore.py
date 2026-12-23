@@ -319,7 +319,10 @@ def send_frame(w, header, payload=b""):
 
 
 def read_exact(r, n):
-    buf = bytearray()
+    first = r.read(n)
+    if len(first) == n:
+        return first  # the usual case for a whole atom: no second copy
+    buf = bytearray(first)
     while len(buf) < n:
         b = r.read(n - len(buf))
         if not b:
@@ -353,7 +356,7 @@ class RemoteHolder:
     so a down holder looks like a missing piece, and the stripe is read from the others."""
 
     remote = True
-    WINDOW = 16  # puts in flight before waiting for a reply
+    WINDOW = 32  # puts in flight before waiting for a reply
 
     def __init__(self, db, hid, spec, pubkey):
         self.db, self.hid, self.spec, self.pubkey = db, hid, spec, pubkey
@@ -1341,6 +1344,36 @@ def punch_hole(fd, off, length):
         return False
 
 
+def frames_ahead(r, depth=32, workers=2):
+    """Yield (header, payload, root) from a stream of request frames, reading ahead and hashing
+    the atoms of puts in worker threads while the caller is busy writing. Order is preserved;
+    root is None for anything but a put. A broken stream raises in the caller."""
+    q = queue.Queue(depth)
+    pool = concurrent.futures.ThreadPoolExecutor(workers)
+
+    def read():
+        try:
+            while True:
+                hdr, body = recv_frame(r)
+                if hdr is None:
+                    break
+                root = pool.submit(lambda b: blake3.blake3(b).hexdigest(), body) if hdr.get("op") == "put" else None
+                q.put((hdr, body, root))
+            q.put(None)
+        except BaseException as e:
+            q.put(e)
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        item = q.get()
+        if item is None:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        hdr, body, root = item
+        yield hdr, body, root.result() if root else None
+
+
 def cmd_serve(a):
     """A holder process: stores atoms by root and answers get, has, put, delete and
     challenge over stdin/stdout. Run it directly, or as `ssh host ... serve --dir D`;
@@ -1401,10 +1434,7 @@ def cmd_serve(a):
     def loc_of(root):
         return db.execute("select seg, slot from atom_map where root=?", (root,)).fetchone()
 
-    while True:
-        hdr, body = recv_frame(rin)
-        if hdr is None:
-            break
+    for hdr, body, body_root in frames_ahead(rin):
         op = hdr.get("op")
         try:
             out, payload = {"ok": True}, b""
@@ -1421,7 +1451,7 @@ def cmd_serve(a):
                 root = hdr["root"]
                 if len(body) != ATOM:
                     raise ValueError("an atom is exactly %d bytes" % ATOM)
-                if blake3.blake3(body).hexdigest() != root:
+                if body_root != root:
                     raise ValueError("root mismatch: refusing to store what does not match its name")
                 if loc_of(root) is not None:  # already here; wanted again, so no longer to be released
                     db.execute("update atom_map set deleted=null where root=?", (root,))
