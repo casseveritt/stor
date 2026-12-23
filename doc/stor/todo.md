@@ -427,8 +427,18 @@ existing store.
    - `sqlcipher3-binary` has no wheel for this Pi's aarch64 piwheels index;
      plain `sqlcipher3` (0.7.0) does and built fine.
    - Sample verify (2026-12-22): 3,000 random files, 27.7 GB, 0 bad,
-     87.5 MB/s. Full verify (all 304,969 files) launched in the background
-     the same day; result to follow once it completes.
+     87.5 MB/s. Full verify (all 304,969 files, every byte of the 1.95 TB
+     re-read through the atom store and checked against the old catalog's
+     hash) finished the same day: 6h 46m, 80.2 MB/s, **0 bad**. The DRISS
+     conversion is verified file by file, end to end.
+   - Along the way, found that `verify` gave no feedback short of a bad
+     result until the whole run finished (no periodic progress line, only
+     a BAD/UNREADABLE print per actual fault and a final summary); fixed
+     to print progress every 500 files with a running bad count. This run
+     predates that fix, so it printed nothing until its final summary
+     line, but faults would still have surfaced immediately: `BAD` and
+     `UNREADABLE` print to stderr, which Python leaves unbuffered even
+     under a redirected log, confirmed by a standalone test.
    Also renamed the on-disk layout per Cass: `segments/seg-NNNNN.dat` is now
    `seg/NNNNN`, the name a zero-padded 5-digit hex segment number with no
    prefix or suffix (`scripts/atomstore.py` updated throughout -- `Segments`,
