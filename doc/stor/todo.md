@@ -447,6 +447,10 @@ existing store.
    `[0-9a-f]{5}` instead). Migrated the live DRISS store's 1,819 segment
    files and its `~/driss/seg` symlink to match; `info` and a handful of
    `verify` samples straight after confirmed nothing broke.
+6l. **Backup overlays: design only (2026-12-22).** See `overlays.md`: backups
+   are kept in their own ledgers over a base store that stays {1,1} and keeps
+   changing. Not built. It needs a content hash per atom and atom numbers that
+   are never reused, and a test of multi-extent files before any repacker.
 7. **Convert the archive -- done, see 6k.** One read of the 1.9 TB,
    resumable, with the old store kept until the new one has been verified
    file by file. The old store is being kept regardless of the verify
