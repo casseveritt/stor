@@ -103,7 +103,7 @@ create table stripes (
 
 create table holders (             -- prototype: where each holder's pieces live
   id     TEXT PRIMARY KEY,
-  path   TEXT NOT NULL,            -- a directory with segments/ ('' = the store directory itself), or proc:COMMAND
+  path   TEXT NOT NULL,            -- a directory with seg/ ('' = the store directory itself), or proc:COMMAND
   site   TEXT NOT NULL,
   pubkey TEXT                      -- a process holder's key, pinned on first use
 );
